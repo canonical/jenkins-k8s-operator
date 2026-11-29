@@ -78,8 +78,10 @@ async def ldap_server_fixture(
 ):
     """Testing LDAP server pod."""
     container = kubernetes.client.V1Container(
+        # The fixture uses the v1 LDAP_ADMIN_* variables and 389/636 ports.
+        # Pin the compatible image instead of following the breaking v2 latest tag.
         name="ldap",
-        image="osixia/openldap",
+        image="osixia/openldap:1.5.0",
         image_pull_policy="IfNotPresent",
         ports=[
             kubernetes.client.V1ContainerPort(container_port=container_port)
