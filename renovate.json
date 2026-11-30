@@ -48,6 +48,13 @@
       "matchDatasources": [
         "custom.jenkins"
       ]
+    },
+    {
+      "allowedVersions": "<0.36",
+      "description": "validators >=0.36 requires Python >=3.11; the charm supports ubuntu@22.04 (Python 3.10).",
+      "matchPackageNames": [
+        "validators"
+      ]
     }
   ],
   "regexManagers": [
