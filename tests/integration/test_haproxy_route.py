@@ -12,9 +12,12 @@ published Gateway URL is unreachable from the agent network.
 """
 
 import asyncio
+import ipaddress
 import json
 import logging
+import subprocess
 import time
+from typing import Any, AsyncGenerator
 from urllib.parse import urlparse
 
 import kubernetes.client
@@ -50,6 +53,8 @@ GAI_APPLICATION_NAME = "gai-agent-ingress"
 GAI_CHANNEL = "1/stable"
 GAI_REVISION = 196
 GAI_GATEWAY_CLASS = "ck-gateway"
+AGENT_DISCOVERY_HOSTNAME = "jenkins-agent.internal"
+AGENT_HOSTS_MARKER = "# jenkins-gai-agent-host"
 # Bounds for the agent-machine probe of the published Gateway URL: curl's
 # total-time bound and the juju action timeout, both in seconds.
 AGENT_PROBE_CURL_TIMEOUT = 20
@@ -119,6 +124,50 @@ def _action_output_fields(action: Action) -> tuple[str, str, str]:
             if stdout is not None or stderr is not None or code is not None:
                 return str(stdout or ""), str(stderr or ""), str(code or "")
     return "", "", ""
+
+
+def _interface_for_node_ip(node_ip: str, interfaces: list[dict[str, Any]]) -> str:
+    """Find the host interface carrying a Kubernetes node's internal address."""
+    matches = {
+        interface["ifname"]
+        for interface in interfaces
+        if any(
+            address.get("family") == "inet" and address.get("local") == node_ip
+            for address in interface.get("addr_info", [])
+        )
+    }
+    if len(matches) != 1:
+        raise ValueError(f"Kubernetes node IP {node_ip} is not assigned to a host interface")
+    return matches.pop()
+
+
+def _host_interface_for_kubernetes_node(kube_config: str) -> str:
+    """Find the host-facing interface used by the local Kubernetes node."""
+    kubernetes.config.load_kube_config(config_file=kube_config)
+    nodes = kubernetes.client.CoreV1Api().list_node().items
+    node_ips = [
+        address.address
+        for node in nodes
+        for address in (node.status.addresses or [])
+        if address.type == "InternalIP"
+    ]
+    interfaces = json.loads(
+        subprocess.run(
+            ["ip", "-j", "-4", "address", "show"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    for node_ip in node_ips:
+        try:
+            return _interface_for_node_ip(node_ip, interfaces)
+        except ValueError:
+            continue
+    raise RuntimeError(
+        "No Kubernetes node InternalIP is assigned to this host; cannot install an on-link "
+        "Gateway VIP route safely."
+    )
 
 
 async def _assert_agent_can_reach_url(unit: Unit, url: str) -> None:
@@ -200,9 +249,9 @@ async def gai_agent_ingress_fixture(model: Model) -> Application:
     GAI replaces Traefik in this lane. The Jenkins charm relates to GAI's
     ``gateway`` endpoint (ingress interface) through ``agent-discovery-ingress``.
     The Gateway uses the cluster's ``ck-gateway`` GatewayClass and HTTPS
-    enforcement is off, so GAI publishes the plain-HTTP URL of the Gateway's own
-    address; the test asserts Jenkins receives that URL and probes it from an
-    agent machine. GAI can briefly block while the relation races its app-data
+    enforcement is off, so GAI publishes the configured plain-HTTP hostname;
+    the test maps it to the allocated VIP inside each LXD agent. GAI can briefly
+    block while the relation races its app-data
     publication before recovering to active, so this wait tolerates transient
     states and the VIP fixture gates on the real Gateway address.
     """
@@ -213,6 +262,7 @@ async def gai_agent_ingress_fixture(model: Model) -> Application:
         trust=True,
         config={
             "gateway-class": GAI_GATEWAY_CLASS,
+            "external-hostname": AGENT_DISCOVERY_HOSTNAME,
             "enforce-https": False,
         },
         application_name=GAI_APPLICATION_NAME,
@@ -251,6 +301,107 @@ async def gateway_vip_fixture(
                 "status conditions and the gateway-api-integrator unit status."
             )
         await asyncio.sleep(5)
+
+
+@pytest_asyncio.fixture(name="gateway_vip_host_route")
+async def gateway_vip_host_route_fixture(
+    gateway_vip: str, kube_config: str
+) -> AsyncGenerator[None, None]:
+    """Install a temporary on-link host route for this allocated Gateway VIP.
+
+    The Kubernetes node advertises the VIP pool with MetalLB L2. A route via
+    the node IP would use the host as its own next hop; instead, send ARP for
+    this dynamically allocated VIP on the node-facing interface.
+    """
+    interface = _host_interface_for_kubernetes_node(kube_config)
+    vip_route = f"{ipaddress.ip_address(gateway_vip)}/32"
+    existing = subprocess.run(
+        ["ip", "-4", "route", "show", "exact", vip_route],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    route_created = False
+    if existing:
+        if f"dev {interface}" not in existing or " via " in f" {existing} ":
+            raise RuntimeError(f"Refusing to replace existing Gateway VIP route: {existing}")
+    else:
+        subprocess.run(
+            ["sudo", "ip", "-4", "route", "add", vip_route, "dev", interface, "scope", "link"],
+            check=True,
+        )
+        route_created = True
+
+    try:
+        selected_route = subprocess.run(
+            ["ip", "-4", "route", "get", gateway_vip],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if f"dev {interface}" not in selected_route or " via " in f" {selected_route} ":
+            raise RuntimeError(
+                f"Gateway VIP did not route on-link via {interface}: {selected_route}"
+            )
+        logger.info(
+            "phase=gateway_vip_host_route vip=%s interface=%s route=%s",
+            gateway_vip,
+            interface,
+            selected_route,
+        )
+        yield
+    finally:
+        if route_created:
+            subprocess.run(
+                ["sudo", "ip", "-4", "route", "del", vip_route, "dev", interface],
+                check=True,
+            )
+
+
+@pytest_asyncio.fixture(name="agent_gateway_hosts")
+async def agent_gateway_hosts_fixture(
+    jenkins_machine_agents: Application, gateway_vip: str
+) -> AsyncGenerator[None, None]:
+    """Map the GAI hostname to its allocated VIP inside disposable LXD agents."""
+    vip = str(ipaddress.ip_address(gateway_vip))
+    add_command = (
+        f"sudo sed -i '/{AGENT_HOSTS_MARKER}$/d' /etc/hosts && "
+        f"printf '%s %s {AGENT_HOSTS_MARKER}\\n' '{vip}' '{AGENT_DISCOVERY_HOSTNAME}' "
+        "| sudo tee -a /etc/hosts >/dev/null && "
+        f"test \"$(getent ahostsv4 '{AGENT_DISCOVERY_HOSTNAME}' | awk 'NR==1 {{print $1}}')\" "
+        f"= '{vip}'"
+    )
+    remove_command = f"sudo sed -i '/{AGENT_HOSTS_MARKER}$/d' /etc/hosts"
+    configured_units: list[Unit] = []
+    try:
+        for unit in jenkins_machine_agents.units:
+            configured_units.append(unit)
+            action = await unit.run(add_command, timeout=AGENT_PROBE_ACTION_TIMEOUT)
+            await action.wait()
+            _, stderr, code = _action_output_fields(action)
+            if action.status != "completed" or code not in ("", "0"):
+                raise RuntimeError(
+                    f"Failed to map {AGENT_DISCOVERY_HOSTNAME} on {unit.name}: "
+                    f"{stderr[:200]!r} (exit {code or 'unknown'})"
+                )
+            logger.info(
+                "phase=agent_gateway_hosts unit=%s hostname=%s vip=%s",
+                unit.name,
+                AGENT_DISCOVERY_HOSTNAME,
+                vip,
+            )
+        yield
+    finally:
+        for unit in configured_units:
+            action = await unit.run(remove_command, timeout=AGENT_PROBE_ACTION_TIMEOUT)
+            await action.wait()
+            _, stderr, code = _action_output_fields(action)
+            if action.status != "completed" or code not in ("", "0"):
+                logger.error(
+                    "Failed to remove temporary Gateway hostname entry from %s: %s",
+                    unit.name,
+                    stderr[:200],
+                )
 
 
 @pytest_asyncio.fixture(scope="module", name="self_signed_certificates")
@@ -520,7 +671,9 @@ async def test_haproxy_server_and_gateway_agent_discovery(
     haproxy_with_spoe: Application,
     gai_agent_ingress: Application,
     gateway_vip: str,
+    gateway_vip_host_route: None,
     jenkins_machine_agents: Application,
+    agent_gateway_hosts: None,
     machine_model: Model,
     ca_cert_path: str,
     jenkins_client_for,
@@ -573,12 +726,12 @@ async def test_haproxy_server_and_gateway_agent_discovery(
     topology = (ServerRoute.HAPROXY, AgentRoute.PATH)
     prefix = expected_jenkins_prefix(model.name, application.name, topology)
 
-    # Jenkins must receive the provider-published Gateway URL
-    # (http://<Gateway-VIP>/<prefix>), not the pod-IP fallback: without an
-    # external-hostname, GAI publishes the Gateway's own address.
+    # Jenkins must receive the provider-published hostname URL, which the LXD
+    # agent's temporary hosts entry resolves to the dynamically allocated VIP.
     published_url = await _published_ingress_url(ops_test, application.units[0])
-    assert published_url == f"http://{gateway_vip}{prefix}", (
-        f"expected the provider-published Gateway URL http://{gateway_vip}{prefix}, "
+    assert published_url == f"http://{AGENT_DISCOVERY_HOSTNAME}{prefix}", (
+        f"expected the provider-published Gateway URL "
+        f"http://{AGENT_DISCOVERY_HOSTNAME}{prefix}, "
         f"got {published_url!r}"
     )
 
