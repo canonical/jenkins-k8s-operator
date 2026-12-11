@@ -339,6 +339,19 @@ async def gateway_vip_host_route_fixture(
         )
         yield
     finally:
+        # Read-only neighbor-table diagnostic; arguments come from validated values.
+        neighbor = subprocess.run(  # nosec
+            ["ip", "-4", "neigh", "show", "to", gateway_vip, "dev", interface],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        logger.info(
+            "phase=gateway_vip_neighbor vip=%s interface=%s neighbor=%s",
+            gateway_vip,
+            interface,
+            neighbor or "<none>",
+        )
         if route_created:
             subprocess.run(  # nosec
                 ["sudo", "ip", "-4", "route", "del", vip_route, "dev", interface],

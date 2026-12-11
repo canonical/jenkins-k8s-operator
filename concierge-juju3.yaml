@@ -20,7 +20,7 @@ providers:
     features:
       load-balancer:
         l2-mode: "true"
-        cidrs: "10.43.45.0/28"
+        cidrs: "10.43.45.1-10.43.45.14" # usable hosts from the /28; exclude network/broadcast
       local-storage: {}
       network: {}
       dns: {}
