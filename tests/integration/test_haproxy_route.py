@@ -1,13 +1,38 @@
 # Copyright 2026 Canonical Ltd.
 # See LICENSE file for licensing details.
 
-"""Integration tests for the jenkins-k8s haproxy-route relation."""
+"""Integration tests for the jenkins-k8s haproxy-route relation.
 
+The combined HAProxy+agent test serves agent discovery through
+gateway-api-integrator (GAI, Gateway API) instead of Traefik: Jenkins' native
+haproxy-route stays directly integrated with the HAProxy offer for the browser
+route, while agent-discovery-ingress is served by a GAI Gateway. LXD machine
+agents have no return route to the cluster's LoadBalancer pool, so the test
+routes them through a temporary raw-TCP forwarder on the host's LXD bridge
+address (see the lxd_agent_route fixture).
+"""
+
+import asyncio
+import ipaddress
+import json
+import logging
+import shlex
+import subprocess  # nosec B404
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import AsyncGenerator
+
+import kubernetes.client
+import kubernetes.config
 import pytest
 import pytest_asyncio
 import requests
 from juju.application import Application
 from juju.model import Model
+from juju.unit import Unit
+from pytest_operator.plugin import OpsTest
 from requests_toolbelt.adapters.host_header_ssl import HostHeaderSSLAdapter
 
 from .constants import (
@@ -19,11 +44,86 @@ from .constants import (
 from .helpers import assert_job_success, get_model_unit_addresses
 from .types_ import KeycloakOIDCMetadata
 
+logger = logging.getLogger(__name__)
+
 EXTERNAL_HOSTNAME = "jenkins.internal"
 SPOE_EXTERNAL_HOSTNAME = "jenkins-spoe.internal"
 HAPROXY_ROUTE_RELATION = "haproxy-route"
 SELF_SIGNED_CERTIFICATES_APP_NAME = "self-signed-certificates"
-AGENT_TRAEFIK_APPLICATION_NAME = "agent-discovery-traefik"
+# gateway-api-integrator (GAI) serves agent-discovery-ingress in this lane
+# instead of Traefik: no ingress-configurator and no Traefik are involved.
+GAI_APPLICATION_NAME = "gai-agent-ingress"
+GAI_CHANNEL = "1/stable"
+GAI_REVISION = 196
+GAI_GATEWAY_CLASS = "ck-gateway"
+GAI_EXTERNAL_HOSTNAME = "jenkins-agent.internal"
+AGENT_HOSTS_MARKER = "jenkins-gai-agent-route"
+FORWARDER_PORT = 80
+
+
+@dataclass(frozen=True)
+class LxdAgentRoute:
+    """The test-local route LXD agent machines use to reach the Gateway."""
+
+    bind_ip: str
+    bind_port: int
+    gateway_vip: str
+    hostname: str
+
+
+_TCP_FORWARDER_SCRIPT = """\
+# Raw TCP forwarder: bind_ip:bind_port -> target_ip:target_port.
+#
+# Forwards the byte stream unchanged so the HTTP Host header, the request path
+# and the WebSocket upgrade survive the hop. Standard library only; the test
+# fixture starts it as a subprocess and terminates it during teardown.
+import socket
+import sys
+import threading
+
+bind_ip, bind_port = sys.argv[1], int(sys.argv[2])
+target_ip, target_port = sys.argv[3], int(sys.argv[4])
+
+
+def pump(source, destination):
+    try:
+        while True:
+            data = source.recv(65536)
+            if not data:
+                break
+            destination.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            destination.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def handle(client):
+    try:
+        upstream = socket.create_connection((target_ip, target_port), timeout=15)
+    except OSError:
+        client.close()
+        return
+    threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
+    threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
+
+
+listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    listener.bind((bind_ip, bind_port))
+except OSError as exc:
+    print(f"BIND_FAILED {exc}", flush=True)
+    sys.exit(1)
+listener.listen(128)
+print(f"LISTENING {bind_ip} {bind_port}", flush=True)
+while True:
+    client, _ = listener.accept()
+    threading.Thread(target=handle, args=(client,), daemon=True).start()
+"""
 
 
 def _has_relation(application: Application, endpoint_name: str) -> bool:
@@ -44,29 +144,378 @@ async def _ensure_relation(
         await model.integrate(f"{application.name}:{endpoint_name}", target)
 
 
-@pytest_asyncio.fixture(scope="module", name="traefik_agent_ingress")
-async def traefik_agent_ingress_fixture(model: Model) -> Application:
-    """Deploy the pinned Traefik used by the PS7 agent-ingress topology."""
-    traefik = await model.deploy(
-        "traefik-k8s",
-        channel="latest/stable",
-        revision=377,
+def _assert_tproxy_sysctl_compatible() -> None:
+    """Fail fast when the kernel would martian-drop the TPROXY'd Gateway path.
+
+    tailscaled and similar tools set ``net.ipv4.conf.all.src_valid_mark=1``, which
+    makes Cilium's stack-TPROXY (fwmark ``0x200`` -> table 2004 ``local default dev
+    lo``) resolve packet sources as local. With ``accept_local=0`` the kernel then
+    drops those packets as martian sources (cilium/cilium#46260). The Gateway path
+    under test therefore needs ``src_valid_mark=1`` together with
+    ``accept_local=1``. This gate only reads sysctls; it never changes them.
+    """
+
+    def _read(name: str) -> str:
+        return Path(f"/proc/sys/net/ipv4/conf/all/{name}").read_text().strip()
+
+    if _read("src_valid_mark") == "1" and _read("accept_local") != "1":
+        pytest.fail(
+            "net.ipv4.conf.all.src_valid_mark=1 with accept_local!=1 makes Cilium's "
+            "TPROXY Gateway path drop packets as martian sources (cilium/cilium#46260). "
+            "Set the runtime value before rerunning (this test never persists sysctl "
+            "changes): sudo sysctl -w net.ipv4.conf.all.accept_local=1"
+        )
+
+
+def _host_ipv4_interfaces() -> list[tuple[str, str, ipaddress.IPv4Network]]:
+    """Return (interface, address, network) for every IPv4 address on the host."""
+    result = subprocess.run(  # nosec B603 B607
+        ["ip", "-4", "-j", "addr", "show"], capture_output=True, text=True, check=False
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"'ip -4 -j addr show' failed: {result.stderr.strip()}")
+    interfaces = []
+    for link in json.loads(result.stdout):
+        for addr_info in link.get("addr_info", []):
+            if addr_info.get("family") != "inet":
+                continue
+            local = addr_info.get("local")
+            # iproute2 spells the JSON key "prefixlen" (no underscore).
+            prefix_len = addr_info.get("prefixlen")
+            if local is None or prefix_len is None:
+                continue
+            interfaces.append(
+                (
+                    link["ifname"],
+                    str(local),
+                    ipaddress.ip_network(f"{local}/{prefix_len}", strict=False),
+                )
+            )
+    return interfaces
+
+
+def _discover_bind_ip(agent_ip: str) -> str:
+    """Return the host address facing the agent network for the given agent IP.
+
+    The forwarder must bind an address that exists on the test host and that the
+    LXD agent machines can reach. The host interface whose network contains the
+    agent address is exactly that bridge address.
+    """
+    interfaces = _host_ipv4_interfaces()
+    matches = {
+        (ifname, address)
+        for ifname, address, network in interfaces
+        if ipaddress.ip_address(agent_ip) in network
+    }
+    if len(matches) != 1:
+        pytest.fail(
+            f"expected exactly one host interface on agent network {agent_ip}, "
+            f"got {sorted(matches)}; host IPv4 interfaces: "
+            f"{[(ifname, address, str(network)) for ifname, address, network in interfaces]}"
+        )
+    ifname, address = matches.pop()
+    logger.info("phase=lxd_bind_ip agent_ip=%s interface=%s bind_ip=%s", agent_ip, ifname, address)
+    return address
+
+
+def _assert_bind_ip_safe(bind_ip: str) -> None:
+    """Never bind a wildcard address or the host's upstream address.
+
+    The validated topology binds the forwarder to the LXD-facing bridge address
+    only: a wildcard bind would expose it on the physical network, and the host
+    upstream address (e.g. 10.201.0.3) must stay untouched.
+    """
+    if ipaddress.ip_address(bind_ip).is_unspecified:
+        pytest.fail(f"forwarder must not bind the wildcard address {bind_ip!r}")
+    default_route = subprocess.run(  # nosec B603 B607
+        ["ip", "-4", "route", "show", "default"], capture_output=True, text=True, check=False
+    )
+    if default_route.returncode != 0:
+        return
+    parts = default_route.stdout.split()
+    if "src" not in parts:
+        return
+    upstream_src = parts[parts.index("src") + 1]
+    if bind_ip == upstream_src:
+        pytest.fail(
+            f"forwarder must not bind the host upstream address {upstream_src!r}; "
+            "bind the LXD-facing bridge address only"
+        )
+
+
+def _assert_no_apache_conflict() -> None:
+    """Verify apache2 (a common :80 occupant) is not active.
+
+    Port occupancy itself is checked by the forwarder's own bind: the listener
+    only starts serving after a successful bind, and BIND_FAILED distinguishes
+    "address already in use" from permission errors.
+    """
+    apache: subprocess.CompletedProcess[str] | None = None
+    try:
+        apache = subprocess.run(  # nosec B603 B607
+            ["systemctl", "is-active", "apache2"], capture_output=True, text=True, check=False
+        )
+    except FileNotFoundError:
+        apache = None
+    if apache is not None and apache.returncode == 0 and apache.stdout.strip() == "active":
+        pytest.fail(
+            "apache2 is active and would conflict with the test forwarder on :80; stop it "
+            "before rerunning (this test never stops services)"
+        )
+
+
+def _bind_requires_privilege(port: int) -> bool:
+    """Return whether binding the port requires elevated privileges.
+
+    Ports below ``net.ipv4.ip_unprivileged_port_start`` need
+    CAP_NET_BIND_SERVICE. The kernel threshold is read read-only; fall back to
+    the traditional 1024 when the file is unavailable.
+    """
+    try:
+        threshold = int(Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text().strip())
+    except (OSError, ValueError):
+        threshold = 1024
+    return port < threshold
+
+
+def _start_forwarder(
+    tmp_path: Path, bind_ip: str, port: int, gateway_vip: str
+) -> subprocess.Popen[str]:
+    """Start the raw-TCP forwarder subprocess and confirm it is listening.
+
+    Binding a privileged port (e.g. 80) needs CAP_NET_BIND_SERVICE, so the
+    forwarder runs through passwordless sudo when the port is privileged. sudo
+    execs the interpreter, so teardown terminates the forwarder directly. The
+    forwarder prints LISTENING only after a successful bind, which is also the
+    authoritative port-availability check.
+    """
+    script = tmp_path / "gateway_tcp_forwarder.py"
+    script.write_text(_TCP_FORWARDER_SCRIPT, encoding="utf-8")
+    command = [sys.executable, str(script), bind_ip, str(port), gateway_vip, str(port)]
+    if _bind_requires_privilege(port):
+        command = ["sudo", "-n", *command]
+    process = subprocess.Popen(  # nosec B603
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    first_line = process.stdout.readline() if process.stdout is not None else ""
+    if not first_line.startswith("LISTENING"):
+        try:
+            _, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _, stderr = process.communicate()
+        pytest.fail(
+            f"Gateway forwarder failed to start on {bind_ip}:{port}: "
+            f"{first_line.strip()!r} {(stderr or '').strip()!r}"
+        )
+    logger.info(
+        "phase=gateway_forwarder listening=%s:%s target=%s:%s", bind_ip, port, gateway_vip, port
+    )
+    return process
+
+
+def _stop_forwarder(process: subprocess.Popen[str]) -> None:
+    """Terminate the forwarder subprocess, escalating to kill if needed."""
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+
+
+async def _add_agent_hosts_entry(
+    ops_test: OpsTest, machine_model: Model, unit: Unit, bind_ip: str
+) -> None:
+    """Map the dedicated agent hostname to the forwarder on one agent unit.
+
+    The agent units live on the machine-model controller, so the juju ssh calls
+    target it explicitly instead of relying on the current controller context.
+    /etc/hosts is root-owned, so the write runs through passwordless sudo.
+    """
+    entry = f"{bind_ip} {GAI_EXTERNAL_HOSTNAME} # {AGENT_HOSTS_MARKER}"
+    quoted = shlex.quote(entry)
+    write_command = shlex.quote(
+        f"grep -qF {quoted} /etc/hosts || printf '%s\\n' {quoted} >> /etc/hosts"
+    )
+    model_target = ["-m", f"{MACHINE_CONTROLLER_NAME}:{machine_model.name}"]
+    ret, _, stderr = await ops_test.juju(
+        "ssh", *model_target, unit.name, f"sudo -n sh -c {write_command}"
+    )
+    assert ret == 0, f"failed to add hosts entry on {unit.name}: {stderr}"
+    ret, stdout, stderr = await ops_test.juju(
+        "ssh", *model_target, unit.name, f"getent hosts {GAI_EXTERNAL_HOSTNAME}"
+    )
+    assert ret == 0 and bind_ip in stdout, (
+        f"{GAI_EXTERNAL_HOSTNAME} does not resolve to {bind_ip} on {unit.name}: "
+        f"{stdout!r} {stderr}"
+    )
+    logger.info("phase=agent_hosts unit=%s entry=%r", unit.name, entry)
+
+
+async def _remove_agent_hosts_entry(ops_test: OpsTest, machine_model: Model, unit: Unit) -> None:
+    """Remove the marker-tagged hosts entry from one agent unit (best effort)."""
+    ret, _, stderr = await ops_test.juju(
+        "ssh",
+        "-m",
+        f"{MACHINE_CONTROLLER_NAME}:{machine_model.name}",
+        unit.name,
+        f"sudo -n sed -i '\\|{AGENT_HOSTS_MARKER}|d' /etc/hosts",
+    )
+    if ret != 0:
+        logger.warning("failed to remove hosts marker from %s: %s", unit.name, stderr)
+
+
+def _get_gateway_ip_address(
+    custom_api: kubernetes.client.CustomObjectsApi, namespace: str, name: str
+) -> str | None:
+    """Return the IPAddress advertised in a Gateway resource status, if any."""
+    try:
+        gateway = custom_api.get_namespaced_custom_object(
+            group="gateway.networking.k8s.io",
+            version="v1",
+            namespace=namespace,
+            plural="gateways",
+            name=name,
+        )
+    except kubernetes.client.ApiException as exc:
+        if exc.status == 404:
+            return None
+        raise
+    for address in (gateway.get("status") or {}).get("addresses") or []:
+        if address.get("type") == "IPAddress" and address.get("value"):
+            return str(address["value"])
+    return None
+
+
+async def _published_ingress_url(ops_test: OpsTest, unit: Unit) -> str | None:
+    """Return the URL the provider published on the agent-discovery relation."""
+    ret, stdout, stderr = await ops_test.juju("show-unit", "--format", "json", unit.name)
+    assert ret == 0, f"juju show-unit failed for {unit.name}: {stderr}"
+    for relation_info in json.loads(stdout)[unit.name].get("relation-info", []):
+        if relation_info.get("endpoint") != "agent-discovery-ingress":
+            continue
+        ingress_raw = (relation_info.get("application-data") or {}).get("ingress")
+        if ingress_raw:
+            return str(json.loads(ingress_raw)["url"])
+    return None
+
+
+@pytest_asyncio.fixture(scope="module", name="gai_agent_ingress")
+async def gai_agent_ingress_fixture(model: Model) -> Application:
+    """Deploy gateway-api-integrator (GAI) serving agent discovery via a Gateway.
+
+    GAI replaces Traefik in this lane. The Jenkins charm relates to GAI's
+    ``gateway`` endpoint (ingress interface) through ``agent-discovery-ingress``.
+    The Gateway uses the cluster's ``ck-gateway`` GatewayClass; HTTPS enforcement
+    is off so the published URL is plain HTTP on port 80, and the dedicated
+    external hostname gives agents a stable name to resolve through the test's
+    local forwarder instead of the cluster VIP. GAI can briefly block while the
+    relation races its app-data publication before recovering to active, so this
+    wait tolerates transient states and the VIP fixture gates on the real
+    Gateway address.
+    """
+    gai = await model.deploy(
+        "gateway-api-integrator",
+        channel=GAI_CHANNEL,
+        revision=GAI_REVISION,
         trust=True,
-        config={"routing_mode": "path"},
-        application_name=AGENT_TRAEFIK_APPLICATION_NAME,
+        config={
+            "gateway-class": GAI_GATEWAY_CLASS,
+            "enforce-https": False,
+            "external-hostname": GAI_EXTERNAL_HOSTNAME,
+        },
+        application_name=GAI_APPLICATION_NAME,
     )
     await model.wait_for_idle(
-        apps=[traefik.name],
+        apps=[gai.name],
         status="active",
         timeout=20 * 60,
-        raise_on_error=False,
+        idle_period=30,
     )
-    unit_ips = await get_model_unit_addresses(model=model, app_name=traefik.name)
-    assert unit_ips, f"Unit IP address not found for {traefik.name}"
-    # Concierge does not provide a LoadBalancer address. Publish the unit
-    # address explicitly so Traefik can provide a usable ingress URL to agents.
-    await traefik.set_config({"external_hostname": unit_ips[0]})
-    return traefik
+    return gai
+
+
+@pytest_asyncio.fixture(scope="module", name="gateway_vip")
+async def gateway_vip_fixture(
+    model: Model, gai_agent_ingress: Application, kube_config: str
+) -> str:
+    """Discover the VIP the cluster load balancer assigned to the GAI Gateway."""
+    kubernetes.config.load_kube_config(config_file=kube_config)
+    custom_api = kubernetes.client.CustomObjectsApi()
+    deadline = time.monotonic() + 5 * 60
+    while True:
+        vip = _get_gateway_ip_address(custom_api, model.name, gai_agent_ingress.name)
+        if vip:
+            logger.info(
+                "phase=gateway_vip gateway=%s namespace=%s vip=%s",
+                gai_agent_ingress.name,
+                model.name,
+                vip,
+            )
+            return vip
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"Gateway {gai_agent_ingress.name!r} in namespace {model.name!r} received no "
+                "IPAddress within 300s. Check 'kubectl get gateway -n <model> <gateway>' "
+                "status conditions and the gateway-api-integrator unit status."
+            )
+        await asyncio.sleep(5)
+
+
+@pytest_asyncio.fixture(scope="function", name="lxd_agent_route")
+async def lxd_agent_route_fixture(
+    ops_test: OpsTest,
+    tmp_path: Path,
+    machine_model: Model,
+    jenkins_machine_agents: Application,
+    gateway_vip: str,
+) -> AsyncGenerator[LxdAgentRoute, None]:
+    """Route LXD agents to the Gateway VIP through a temporary host forwarder.
+
+    The LXD machine network has no return route to the cluster's LoadBalancer
+    pool, so agents cannot reach the Gateway VIP directly. The validated
+    accommodation starts a raw-TCP forwarder on the host's LXD-facing bridge
+    address (the agents' next hop) that forwards to the dynamically discovered
+    Gateway VIP, preserving HTTP Host headers and paths byte for byte. Each
+    agent unit resolves the dedicated external hostname to that bridge address
+    through /etc/hosts, added and removed within this fixture's lifecycle.
+
+    The forwarder is a test-only subprocess and the hosts mappings are removed
+    during teardown even when the test fails; nothing is persisted and no
+    sysctl, package or service state is changed. The bind address is discovered
+    from the host interfaces (never a wildcard, never the host upstream
+    address); apache2 must not be active, and the forwarder's own bind is the
+    authoritative port-availability check. Binding the privileged port 80 runs
+    the forwarder through passwordless sudo; the /etc/hosts writes run through
+    passwordless sudo on the agent machines.
+    """
+    _assert_tproxy_sysctl_compatible()
+    agent_ips = await get_model_unit_addresses(machine_model, jenkins_machine_agents.name)
+    assert agent_ips, f"no unit addresses found for {jenkins_machine_agents.name}"
+    bind_ip = _discover_bind_ip(agent_ips[0])
+    _assert_bind_ip_safe(bind_ip)
+    _assert_no_apache_conflict()
+    forwarder = _start_forwarder(tmp_path, bind_ip, FORWARDER_PORT, gateway_vip)
+    try:
+        for unit in jenkins_machine_agents.units:
+            await _add_agent_hosts_entry(ops_test, machine_model, unit, bind_ip)
+        yield LxdAgentRoute(
+            bind_ip=bind_ip,
+            bind_port=FORWARDER_PORT,
+            gateway_vip=gateway_vip,
+            hostname=GAI_EXTERNAL_HOSTNAME,
+        )
+    finally:
+        for unit in jenkins_machine_agents.units:
+            try:
+                await _remove_agent_hosts_entry(ops_test, machine_model, unit)
+            except Exception:  # pragma: no cover - teardown must not mask test results
+                logger.exception("hosts entry cleanup failed for %s", unit.name)
+        _stop_forwarder(forwarder)
 
 
 @pytest_asyncio.fixture(scope="module", name="self_signed_certificates")
@@ -330,33 +779,52 @@ async def test_haproxy_spoe_redirects_to_oidc(
 
 
 @pytest.mark.abort_on_fail
-async def test_haproxy_server_and_traefik_agent_discovery(
+async def test_haproxy_server_and_gateway_agent_discovery(
     model: Model,
     application: Application,
     haproxy_with_spoe: Application,
-    traefik_agent_ingress: Application,
+    gai_agent_ingress: Application,
+    lxd_agent_route: LxdAgentRoute,
     jenkins_machine_agents: Application,
     machine_model: Model,
     ca_cert_path: str,
     jenkins_client_for,
+    ops_test: OpsTest,
 ):
-    """Verify HAProxy serves Jenkins while Traefik serves machine agents."""
+    """Verify HAProxy serves the Jenkins UI while GAI serves agent discovery.
+
+    Jenkins' native haproxy-route stays directly integrated with the HAProxy
+    offer (browser route behind SPOE/OIDC), the cross-model agent offer is
+    preserved, and agent-discovery-ingress is served by gateway-api-integrator
+    instead of Traefik. Agents reach the Gateway through the lxd_agent_route
+    forwarder because the LXD machine network has no return route to the
+    cluster VIP pool.
+    """
     await application.set_config({"external-hostname": SPOE_EXTERNAL_HOSTNAME})
 
+    # Cross-model relation: k8s model (jenkins) -> machine model (haproxy).
     await _ensure_relation(
         model,
         application,
         HAPROXY_ROUTE_RELATION,
         f"{MACHINE_CONTROLLER_NAME}:admin/{machine_model.name}.{HAPROXY_ROUTE_RELATION}",
     )
+    # Agent discovery through GAI's gateway endpoint (ingress interface).
     await _ensure_relation(
-        model, application, "agent-discovery-ingress", f"{traefik_agent_ingress.name}:ingress"
+        model, application, "agent-discovery-ingress", f"{gai_agent_ingress.name}:gateway"
     )
+    # Cross-model agent offer, established only after the forwarder and the
+    # agent /etc/hosts mappings are in place so the first agent connection
+    # already resolves through the Gateway route.
     await _ensure_relation(
         model, application, "agent", f"{MACHINE_CONTROLLER_NAME}:admin/{machine_model.name}.agent"
     )
 
-    await model.wait_for_idle(apps=[application.name], wait_for_active=True, timeout=20 * 60)
+    await model.wait_for_idle(
+        apps=[application.name, gai_agent_ingress.name],
+        wait_for_active=True,
+        timeout=20 * 60,
+    )
     await machine_model.wait_for_idle(
         apps=[haproxy_with_spoe.name], wait_for_active=True, timeout=20 * 60
     )
@@ -374,9 +842,20 @@ async def test_haproxy_server_and_traefik_agent_discovery(
     # Jenkins serves the UI and the agent protocol from one global prefix. With
     # haproxy-route as the server route and a path-routed agent route, the agent
     # route defines that prefix, and the charm publishes it to haproxy-route so
-    # the server route still reaches Jenkins.
+    # the server route still reaches Jenkins. GAI matches the same PathPrefix
+    # without a rewrite filter, so the prefix survives end to end.
     topology = (ServerRoute.HAPROXY, AgentRoute.PATH)
     prefix = expected_jenkins_prefix(model.name, application.name, topology)
+
+    # The charm must publish the GAI hostname URL (not the pod-IP fallback) to
+    # agents: the dedicated external-hostname with enforce-https=false makes GAI
+    # publish http://jenkins-agent.internal/<prefix>, which agents resolve
+    # through the forwarder.
+    published_url = await _published_ingress_url(ops_test, application.units[0])
+    assert published_url == f"http://{GAI_EXTERNAL_HOSTNAME}{prefix}", (
+        f"expected the GAI hostname URL http://{GAI_EXTERNAL_HOSTNAME}{prefix}, "
+        f"got {published_url!r}"
+    )
 
     haproxy_ip = (await get_model_unit_addresses(machine_model, haproxy_with_spoe.name))[0]
     session = requests.Session()
@@ -396,6 +875,20 @@ async def test_haproxy_server_and_traefik_agent_discovery(
     assert "openid-connect/auth" in location, (
         f"Expected the SPOE OIDC redirect, got Location: {location}"
     )
+
+    # The agent route serves the JNLP jar without OIDC (SPOE fronts the HAProxy
+    # browser route only) and preserves the prefix: fetch it through the
+    # forwarder exactly like the LXD agents do.
+    jar_response = requests.get(
+        f"http://{lxd_agent_route.bind_ip}:{lxd_agent_route.bind_port}{prefix}/jnlpJars/agent.jar",
+        headers={"Host": lxd_agent_route.hostname},
+        timeout=60,
+    )
+    assert jar_response.status_code == 200, (
+        f"Expected the agent JNLP jar from the Gateway route, got "
+        f"{jar_response.status_code}: {jar_response.content[:200]!r}"
+    )
+    assert jar_response.content[:4] == b"PK\x03\x04", "agent.jar response is not a Java archive"
 
     # The direct unit address carries the same prefix: Jenkins serves nothing at
     # the root once a prefix is set, so a root-URL client would 404 on /computer.
