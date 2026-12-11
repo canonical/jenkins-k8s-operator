@@ -15,9 +15,9 @@ import asyncio
 import ipaddress
 import json
 import logging
-import subprocess
+import subprocess  # nosec B404
 import time
-from typing import Any, AsyncGenerator
+from typing import AsyncGenerator
 from urllib.parse import urlparse
 
 import kubernetes.client
@@ -31,6 +31,8 @@ from juju.model import Model
 from juju.unit import Unit
 from pytest_operator.plugin import OpsTest
 from requests_toolbelt.adapters.host_header_ssl import HostHeaderSSLAdapter
+
+from tests.gateway_vip_network import interface_for_node_ip
 
 from .constants import (
     MACHINE_CONTROLLER_NAME,
@@ -126,21 +128,6 @@ def _action_output_fields(action: Action) -> tuple[str, str, str]:
     return "", "", ""
 
 
-def _interface_for_node_ip(node_ip: str, interfaces: list[dict[str, Any]]) -> str:
-    """Find the host interface carrying a Kubernetes node's internal address."""
-    matches = {
-        interface["ifname"]
-        for interface in interfaces
-        if any(
-            address.get("family") == "inet" and address.get("local") == node_ip
-            for address in interface.get("addr_info", [])
-        )
-    }
-    if len(matches) != 1:
-        raise ValueError(f"Kubernetes node IP {node_ip} is not assigned to a host interface")
-    return matches.pop()
-
-
 def _host_interface_for_kubernetes_node(kube_config: str) -> str:
     """Find the host-facing interface used by the local Kubernetes node."""
     kubernetes.config.load_kube_config(config_file=kube_config)
@@ -152,7 +139,7 @@ def _host_interface_for_kubernetes_node(kube_config: str) -> str:
         if address.type == "InternalIP"
     ]
     interfaces = json.loads(
-        subprocess.run(
+        subprocess.run(  # nosec
             ["ip", "-j", "-4", "address", "show"],
             check=True,
             capture_output=True,
@@ -161,7 +148,7 @@ def _host_interface_for_kubernetes_node(kube_config: str) -> str:
     )
     for node_ip in node_ips:
         try:
-            return _interface_for_node_ip(node_ip, interfaces)
+            return interface_for_node_ip(node_ip, interfaces)
         except ValueError:
             continue
     raise RuntimeError(
@@ -315,7 +302,8 @@ async def gateway_vip_host_route_fixture(
     """
     interface = _host_interface_for_kubernetes_node(kube_config)
     vip_route = f"{ipaddress.ip_address(gateway_vip)}/32"
-    existing = subprocess.run(
+    # These are fixed iproute2 commands with validated IP/interface arguments; no shell is used.
+    existing = subprocess.run(  # nosec
         ["ip", "-4", "route", "show", "exact", vip_route],
         check=True,
         capture_output=True,
@@ -326,14 +314,14 @@ async def gateway_vip_host_route_fixture(
         if f"dev {interface}" not in existing or " via " in f" {existing} ":
             raise RuntimeError(f"Refusing to replace existing Gateway VIP route: {existing}")
     else:
-        subprocess.run(
+        subprocess.run(  # nosec
             ["sudo", "ip", "-4", "route", "add", vip_route, "dev", interface, "scope", "link"],
             check=True,
         )
         route_created = True
 
     try:
-        selected_route = subprocess.run(
+        selected_route = subprocess.run(  # nosec
             ["ip", "-4", "route", "get", gateway_vip],
             check=True,
             capture_output=True,
@@ -352,7 +340,7 @@ async def gateway_vip_host_route_fixture(
         yield
     finally:
         if route_created:
-            subprocess.run(
+            subprocess.run(  # nosec
                 ["sudo", "ip", "-4", "route", "del", vip_route, "dev", interface],
                 check=True,
             )
