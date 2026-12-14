@@ -14,7 +14,11 @@ providers:
   k8s:
     enable: true
     bootstrap: true
-    channel: 1.32-classic/stable
+    # Cilium >= 1.19.5 (shipped with CK 1.37) is required for Gateway API:
+    # earlier Cilium omits kubernetes.io/service-name on the Gateway's
+    # EndpointSlice, so MetalLB never announces Gateway VIPs (cilium#45209).
+    # 1.37 is candidate-only for now (stable unpublished); revisit on release.
+    channel: 1.37-classic/candidate
     bootstrap-constraints:
       root-disk: "2G"
     features:
