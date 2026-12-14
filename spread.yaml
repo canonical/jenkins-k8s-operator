@@ -15,6 +15,13 @@ backends:
     prepare: |
       snap install charmcraft --classic
       sudo -u ubuntu -H juju switch concierge-k8s:testing
+      # Make Gateway API VIPs reachable from LXD machine agents. Cilium only
+      # attaches its TC hooks to devices it manages, and it skips bridges
+      # during auto-detection, so add the LXD bridge (lxdbr0) explicitly. The
+      # devices list REPLACES auto-detection, so keep the default-route uplink
+      # in it as well. See cilium devices annotation (k8sd/v1alpha1/cilium/devices).
+      UPLINK="$(ip -4 route show default | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+      sudo k8s set "annotations={\"k8sd/v1alpha1/cilium/devices\": \"${UPLINK} lxdbr0\"}"
     # Spread runs backend debug-each immediately after a task fails. Keep
     # this focused on the ephemeral Juju model and workload state that the
     # outer workflow cannot inspect after the spread task has returned.
