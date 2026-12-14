@@ -15,7 +15,6 @@ import asyncio
 import ipaddress
 import json
 import logging
-import subprocess  # nosec B404
 import time
 from typing import AsyncGenerator
 from urllib.parse import urlparse
@@ -31,8 +30,6 @@ from juju.model import Model
 from juju.unit import Unit
 from pytest_operator.plugin import OpsTest
 from requests_toolbelt.adapters.host_header_ssl import HostHeaderSSLAdapter
-
-from tests.gateway_vip_network import interface_for_node_ip
 
 from .constants import (
     MACHINE_CONTROLLER_NAME,
@@ -126,35 +123,6 @@ def _action_output_fields(action: Action) -> tuple[str, str, str]:
             if stdout is not None or stderr is not None or code is not None:
                 return str(stdout or ""), str(stderr or ""), str(code or "")
     return "", "", ""
-
-
-def _host_interface_for_kubernetes_node(kube_config: str) -> str:
-    """Find the host-facing interface used by the local Kubernetes node."""
-    kubernetes.config.load_kube_config(config_file=kube_config)
-    nodes = kubernetes.client.CoreV1Api().list_node().items
-    node_ips = [
-        address.address
-        for node in nodes
-        for address in (node.status.addresses or [])
-        if address.type == "InternalIP"
-    ]
-    interfaces = json.loads(
-        subprocess.run(  # nosec
-            ["ip", "-j", "-4", "address", "show"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-    )
-    for node_ip in node_ips:
-        try:
-            return interface_for_node_ip(node_ip, interfaces)
-        except ValueError:
-            continue
-    raise RuntimeError(
-        "No Kubernetes node InternalIP is assigned to this host; cannot install an on-link "
-        "Gateway VIP route safely."
-    )
 
 
 async def _assert_agent_can_reach_url(unit: Unit, url: str) -> None:
@@ -288,75 +256,6 @@ async def gateway_vip_fixture(
                 "status conditions and the gateway-api-integrator unit status."
             )
         await asyncio.sleep(5)
-
-
-@pytest_asyncio.fixture(name="gateway_vip_host_route")
-async def gateway_vip_host_route_fixture(
-    gateway_vip: str, kube_config: str
-) -> AsyncGenerator[None, None]:
-    """Install a temporary on-link host route for this allocated Gateway VIP.
-
-    The Kubernetes node advertises the VIP pool with MetalLB L2. A route via
-    the node IP would use the host as its own next hop; instead, send ARP for
-    this dynamically allocated VIP on the node-facing interface.
-    """
-    interface = _host_interface_for_kubernetes_node(kube_config)
-    vip_route = f"{ipaddress.ip_address(gateway_vip)}/32"
-    # These are fixed iproute2 commands with validated IP/interface arguments; no shell is used.
-    existing = subprocess.run(  # nosec
-        ["ip", "-4", "route", "show", "exact", vip_route],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    route_created = False
-    if existing:
-        if f"dev {interface}" not in existing or " via " in f" {existing} ":
-            raise RuntimeError(f"Refusing to replace existing Gateway VIP route: {existing}")
-    else:
-        subprocess.run(  # nosec
-            ["sudo", "ip", "-4", "route", "add", vip_route, "dev", interface, "scope", "link"],
-            check=True,
-        )
-        route_created = True
-
-    try:
-        selected_route = subprocess.run(  # nosec
-            ["ip", "-4", "route", "get", gateway_vip],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        if f"dev {interface}" not in selected_route or " via " in f" {selected_route} ":
-            raise RuntimeError(
-                f"Gateway VIP did not route on-link via {interface}: {selected_route}"
-            )
-        logger.info(
-            "phase=gateway_vip_host_route vip=%s interface=%s route=%s",
-            gateway_vip,
-            interface,
-            selected_route,
-        )
-        yield
-    finally:
-        # Read-only neighbor-table diagnostic; arguments come from validated values.
-        neighbor = subprocess.run(  # nosec
-            ["ip", "-4", "neigh", "show", "to", gateway_vip, "dev", interface],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        logger.info(
-            "phase=gateway_vip_neighbor vip=%s interface=%s neighbor=%s",
-            gateway_vip,
-            interface,
-            neighbor or "<none>",
-        )
-        if route_created:
-            subprocess.run(  # nosec
-                ["sudo", "ip", "-4", "route", "del", vip_route, "dev", interface],
-                check=True,
-            )
 
 
 @pytest_asyncio.fixture(name="agent_gateway_hosts")
@@ -672,7 +571,6 @@ async def test_haproxy_server_and_gateway_agent_discovery(
     haproxy_with_spoe: Application,
     gai_agent_ingress: Application,
     gateway_vip: str,
-    gateway_vip_host_route: None,
     jenkins_machine_agents: Application,
     agent_gateway_hosts: None,
     machine_model: Model,
