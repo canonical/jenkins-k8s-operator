@@ -503,7 +503,7 @@ def _parse_jcasc_environment_secrets(
             f"jcasc-environment-secrets secret not found: {secret_uri}"
         ) from exc
 
-    content = secret.get_content()
+    content = secret.get_content(refresh=True)
     if not content:
         logger.warning("jcasc-environment-secrets secret is empty, ignoring")
         return None
