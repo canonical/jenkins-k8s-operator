@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 2026-12-15
+
+- Initialize relation-managed Jenkins nodes with agent `labels`, `executors`, and `remote_fs`
+  values only on creation. Existing nodes preserve manually managed labels and executors; only
+  explicitly published `remote_fs` changes continue to be reconciled.
+
 ## 2026-11-18
 
 - Limit automatic Jenkins home ownership reconciliation to the Jenkins home

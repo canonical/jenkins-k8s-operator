@@ -63,9 +63,10 @@ as before.
 
 Relation-managed agent nodes are cleaned up when their relation departs. During reconciliation,
 any Jenkins node that is not present in a current agent relation is also removed unless its name
-matches an entry in `external-agent-nodes`. Matching nodes are also excluded from relation
-reconciliation, so their labels, executors, workspace paths, and other settings are not changed. If
-an external node also appears in relation data, the charm keeps the relation data needed for
-connectivity but does not create or update the Jenkins node. Ensure every externally managed node
-matches an entry before enabling this configuration, otherwise it will be treated as unmanaged and
-removed.
+matches an entry in `external-agent-nodes`. Relation-managed nodes keep manual label and executor
+changes after creation; only an explicitly published `remote_fs` value is reconciled. Matching
+`external-agent-nodes` entries are excluded from all relation reconciliation, so their labels,
+executors, workspace paths, and other settings are not changed. If an external node also appears in
+relation data, the charm keeps the relation data needed for connectivity but does not create or
+update the Jenkins node. Ensure every externally managed node matches an entry before enabling this
+configuration, otherwise it will be treated as unmanaged and removed.

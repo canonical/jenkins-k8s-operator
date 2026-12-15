@@ -395,7 +395,10 @@ class JenkinsK8sOperatorCharm(ops.CharmBase):
         container.replan()
 
     def _reconcile_agents(self, state: State, client: jenkins.Jenkins) -> None:
-        """Reconcile Jenkins agent nodes to match relation state.
+        """Reconcile Jenkins agent nodes and relation state.
+
+        Agent-published labels and executors initialize new nodes only. Existing
+        nodes are left untouched except for explicit remote filesystem updates.
 
         Args:
             state: The current charm state.
@@ -436,7 +439,7 @@ class JenkinsK8sOperatorCharm(ops.CharmBase):
                 api_client=client,
                 agent_discovery_url=typing.cast(str, agent_discovery_url),
             )
-            self._update_agent_nodes_from_relation(
+            self._reconcile_agent_remote_fs_from_relation(
                 agent_relation=state.agent_relation_meta,
                 agent_nodes=agent_nodes,
                 external_agent_nodes=external_agent_nodes,
@@ -624,7 +627,10 @@ class JenkinsK8sOperatorCharm(ops.CharmBase):
         api_client: jenkins.Jenkins,
         agent_discovery_url: str,
     ) -> None:
-        """Add agent nodes from relation data.
+        """Create missing agent nodes from relation data.
+
+        Relation-provided labels, executors, and remote filesystem are applied as
+        initial values on node creation only.
 
         Args:
             agent_relation: Mapping of agent relation to agent metadata.
@@ -645,8 +651,8 @@ class JenkinsK8sOperatorCharm(ops.CharmBase):
             ]
             for unregistered_agent in unregistered_agents:
                 try:
-                    # AgentMeta includes remote_fs, which the Jenkins API wrapper
-                    # applies to the newly created controller-side node.
+                    # Initial values only: labels, executors, and remote_fs seed
+                    # the newly created controller-side node.
                     api_client.add_agent_node(agent_meta=unregistered_agent)
                 except jenkins.JenkinsError:
                     logger.exception("Failed to register agent node: %s", unregistered_agent)
@@ -673,14 +679,18 @@ class JenkinsK8sOperatorCharm(ops.CharmBase):
                     raise
             relation.data[self.model.unit].update(agent_relation_data)
 
-    def _update_agent_nodes_from_relation(
+    def _reconcile_agent_remote_fs_from_relation(
         self,
         agent_relation: typing.Mapping[ops.Relation, list[AgentMeta]],
         agent_nodes: list[typing.Any],
         external_agent_nodes: frozenset[str],
         api_client: jenkins.Jenkins,
     ) -> None:
-        """Update existing Jenkins agent nodes to match relation remote filesystems.
+        """Reconcile explicit remote filesystems for existing relation-managed nodes.
+
+        Labels and executors are initialization-only and are not changed for
+        existing nodes. Nodes without an explicit relation remote filesystem retain
+        their controller-side configuration.
 
         Args:
             agent_relation: Mapping of agent relation to agent metadata.
@@ -698,14 +708,17 @@ class JenkinsK8sOperatorCharm(ops.CharmBase):
             node
             for node in agent_nodes
             if node.name in agent_meta_by_name
+            and agent_meta_by_name[node.name].remote_fs is not None
             and not is_external_agent_node(node.name, external_agent_nodes)
         )
         for node in nodes_to_update:
             agent_meta = agent_meta_by_name[node.name]
             try:
-                api_client.reconcile_agent_node(node=node, agent_meta=agent_meta)
+                api_client.reconcile_agent_node_remote_fs(
+                    node=node, remote_fs=typing.cast(str, agent_meta.remote_fs)
+                )
             except jenkins.JenkinsError:
-                logger.exception("Failed to update agent node: %s", agent_meta)
+                logger.exception("Failed to update agent node: %s", agent_meta.name)
                 raise
 
     def _reconcile_pre_startup_configurations(

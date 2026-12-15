@@ -14,11 +14,15 @@ Example agent integrate command:
 juju relate jenkins-k8s:agent jenkins-agent-k8s:agent
 ```
 
-The agent charm publishes `executors`, `labels`, and `name` in its unit relation data. It may
-optionally publish `remote_fs` to set the Jenkins agent's remote filesystem. If `remote_fs` is not
-published, a new node is created with an empty remote root and existing nodes retain their current
-controller-side Jenkins UI configuration. Explicit `remote_fs` changes are applied during
-reconciliation.
+The agent charm publishes `executors`, `labels`, and `name` in its unit relation data. The
+`executors` and `labels` values are applied only when the Jenkins node is first registered. Later
+changes to those relation values do not modify an existing node; manual Jenkins node changes are
+preserved.
+
+The agent charm may optionally publish `remote_fs` to set the Jenkins agent's remote filesystem.
+If `remote_fs` is not published, a new node uses `/var/lib/jenkins` and existing nodes retain their
+current controller-side Jenkins UI configuration. Explicit `remote_fs` changes are still applied
+during reconciliation.
 
 To create a [cross model relation](https://documentation.ubuntu.com/juju/3.6/howto/manage-relations/#add-a-cross-model-relation) with
 a jenkins-agent (VM) charm, create an offer from the machine model.

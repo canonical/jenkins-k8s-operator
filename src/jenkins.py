@@ -473,50 +473,34 @@ class Jenkins:
             logger.error("Failed to add agent node, %s", exc)
             raise JenkinsError("Failed to add agent node.") from exc
 
-    def reconcile_agent_node(self, node: Node, agent_meta: state.AgentMeta) -> None:
-        """Reconcile an existing agent node with relation metadata.
+    def reconcile_agent_node_remote_fs(self, node: Node, remote_fs: str) -> None:
+        """Reconcile an existing agent node's remote filesystem.
 
-        The complete agent metadata is accepted here so all node properties owned
-        by this relation can be reconciled in one configuration update. The node
-        name is the identity; executors and labels are always managed, while the
-        remote filesystem is managed only when explicitly supplied.
+        Only the remoteFS element is updated. Labels, executors, and all other
+        node configuration are initialized when the node is created and are left
+        untouched afterwards.
 
         Args:
             node: The existing Jenkins agent node.
-            agent_meta: The desired agent metadata.
+            remote_fs: The desired remote filesystem path.
 
         Raises:
             JenkinsError: if an error occurred updating the node configuration.
         """
         try:
             config_tree = node._get_config_element_tree()  # pylint: disable=protected-access
-            desired_elements = {
-                "numExecutors": str(agent_meta.executors),
-                "label": agent_meta.labels,
-            }
-            if agent_meta.remote_fs is not None:
-                desired_elements["remoteFS"] = agent_meta.remote_fs
-
-            changed = False
-            for element_name, desired_value in desired_elements.items():
-                element = config_tree.find(element_name)
-                if element is None:
-                    element = ET.SubElement(config_tree, element_name)
-                    current_value = ""
-                else:
-                    current_value = element.text or ""
-                if element_name == "remoteFS":
-                    values_match = current_value.rstrip("/") == desired_value.rstrip("/")
-                else:
-                    values_match = current_value == desired_value
-                if not values_match:
-                    element.text = desired_value
-                    changed = True
-            if changed:
+            element = config_tree.find("remoteFS")
+            if element is None:
+                element = ET.SubElement(config_tree, "remoteFS")
+                current_value = ""
+            else:
+                current_value = element.text or ""
+            if current_value.rstrip("/") != remote_fs.rstrip("/"):
+                element.text = remote_fs
                 node.upload_config(ET.tostring(config_tree))
         except jenkinsapi.custom_exceptions.JenkinsAPIException as exc:
-            logger.error("Failed to reconcile agent node configuration, %s", exc)
-            raise JenkinsError("Failed to reconcile agent node configuration.") from exc
+            logger.error("Failed to reconcile agent node remote filesystem, %s", exc)
+            raise JenkinsError("Failed to reconcile agent node remote filesystem.") from exc
 
     def list_agent_nodes(self) -> list[jenkinsapi.node.Node]:
         """Get agent nodes from Jenkins.
