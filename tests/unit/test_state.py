@@ -897,6 +897,40 @@ def test_jcasc_environment_secrets_secret_parsed(mock_charm: MagicMock, secret_i
     assert charm_state.jcasc_environment_secrets == {"VAR1": "value1", "VAR2": "value2"}
 
 
+def test_jcasc_environment_secrets_secret_refreshed(mock_charm: MagicMock, secret_id: str):
+    """
+    arrange: given a charm with jcasc-environment-secrets secret URI set.
+    act: when state is initialized from charm.
+    assert: the secret content is fetched with refresh=True so rotations apply.
+    """
+    mock_secret = MagicMock()
+    mock_secret.get_content.return_value = {
+        "APP_ID": "app-id",
+        "GITHUB_APP_ID": "123456",
+        "OIDC_CLIENT_ID": "redacted",
+    }
+    admin_secret = MagicMock()
+    admin_secret.get_content.return_value = {}
+    mock_charm.model.get_secret.side_effect = (
+        lambda **kwargs: mock_secret if kwargs.get("id") else admin_secret
+    )
+    mock_charm.config = {
+        "jcasc-config": "",
+        "jcasc-repository": "",
+        "jcasc-environment-secrets": secret_id,
+    }
+    mock_charm.model.get_relation.return_value = None
+
+    charm_state = state.State.from_charm(mock_charm)
+
+    mock_secret.get_content.assert_called_once_with(refresh=True)
+    assert charm_state.jcasc_environment_secrets == {
+        "APP_ID": "app-id",
+        "GITHUB_APP_ID": "123456",
+        "OIDC_CLIENT_ID": "redacted",
+    }
+
+
 def test_jcasc_environment_secrets_empty_secret_ignored(mock_charm: MagicMock, secret_id: str):
     """
     arrange: given a charm with jcasc-environment-secrets pointing to empty secret.
