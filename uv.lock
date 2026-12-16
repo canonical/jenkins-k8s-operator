@@ -1113,10 +1113,10 @@ integration = [
     { name = "jinja2", specifier = "==3.1.6" },
     { name = "jubilant" },
     { name = "juju", specifier = ">=3,<4" },
-    { name = "lightkube", specifier = "==1.0.2" },
+    { name = "lightkube", specifier = "==1.0.3" },
     { name = "macaroonbakery" },
     { name = "opcli", marker = "python_full_version >= '3.12'", git = "https://github.com/canonical/charm-ci.git?tag=v1.0.2" },
-    { name = "pyotp", specifier = "==2.12.4" },
+    { name = "pyotp", specifier = "==2.12.5" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-operator" },
@@ -1131,11 +1131,11 @@ lint = [
     { name = "httpx", specifier = "==0.29.0" },
     { name = "jinja2", specifier = "==3.1.6" },
     { name = "jubilant" },
-    { name = "lightkube", specifier = "==1.0.2" },
+    { name = "lightkube", specifier = "==1.0.3" },
     { name = "mypy" },
     { name = "ops", extras = ["testing"] },
     { name = "pep8-naming" },
-    { name = "pyotp", specifier = "==2.12.4" },
+    { name = "pyotp", specifier = "==2.12.5" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-operator" },
@@ -1278,7 +1278,7 @@ wheels = [
 
 [[package]]
 name = "lightkube"
-version = "1.0.2"
+version = "1.0.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx2", extra = ["http2", "ws"] },
@@ -1286,9 +1286,9 @@ dependencies = [
     { name = "msgspec" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b7/3a/0ae47892fcd24a55b7c1158327a942866c75d9b851fc5726bce089c4ae0a/lightkube-1.0.2.tar.gz", hash = "sha256:13c770cfe13890afc32dcabf06490e256bd581b374bdc6f2e7553ed2ff868f0c", size = 38800, upload-time = "2026-10-31T11:26:50.449Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/51/0c/2ab6a2f962ad9b4b80f90707ab6dbe5aa47f7cb43099aa072a3ae92bb553/lightkube-1.0.3.tar.gz", hash = "sha256:2b97545775765d12bc3bf5bfe4f9e976bd04a14a9a30d985a1fe3791e87b6706", size = 38806, upload-time = "2026-12-13T10:13:19.638Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/97/1f/0aaa9bf2540100d2b5d5dcc629562af8c95119f1819bc63218258144f415/lightkube-1.0.2-py3-none-any.whl", hash = "sha256:98ecfafb856ce27284842d2c4af718362c4802fe20dc9997a05dceb3c40195ed", size = 49321, upload-time = "2026-10-31T11:26:52.053Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/24/0d5ecef89f19e4ec8947a2038a850a9a6ab465db10f27a01efcf56c0844e/lightkube-1.0.3-py3-none-any.whl", hash = "sha256:86943f19f849211baac872ffabf1149fa3c81b1671dff1962903124f19a9de42", size = 49327, upload-time = "2026-12-13T10:13:21.328Z" },
 ]
 
 [[package]]
@@ -2043,11 +2043,11 @@ wheels = [
 
 [[package]]
 name = "pyotp"
-version = "2.12.4"
+version = "2.12.5"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/8e/f9/6d951d8cd3545049a32cef991ab09a09e4e91126f2650627afc6cf45887a/pyotp-2.12.4.tar.gz", hash = "sha256:3ec3b8eca50dbd6d62318f12449ea27fb289c6f38dc4b9f69e2eaaee17b7e215", size = 28799, upload-time = "2026-12-03T04:06:51.244Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8f/0d/ae97f995208666bcf3e2ff671fcdf857e9eecbaee07886dd7fc366f7b17c/pyotp-2.12.5.tar.gz", hash = "sha256:523736bbde58bfed2dc08876dbd58fceca051bf8f48ca553063b73f033cda54c", size = 28957, upload-time = "2026-12-10T16:43:41.628Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/17/d6/7ae72f667bbda4d1c2148e5f151e916feb736778be1f4d3c9d7513f21c81/pyotp-2.12.4-py3-none-any.whl", hash = "sha256:1b7e4acda5f95b0bec4909fa0e49312f794f43578ff7ba91a930e63ad3a113e0", size = 17364, upload-time = "2026-12-03T04:06:49.973Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/02/28219a3744301406909d1ba1ef21368d320ff06225f83801a0e9e9d257a1/pyotp-2.12.5-py3-none-any.whl", hash = "sha256:c1048a63b47a22bf59baa322f7799f0cac8fcf509d411fd1ca92dce0b087c827", size = 17374, upload-time = "2026-12-10T16:43:40.605Z" },
 ]
 
 [[package]]

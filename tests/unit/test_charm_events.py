@@ -364,6 +364,86 @@ def test_jcasc_environment_secrets_injected_during_reconcile(
     assert captured_env.get("VAR2") == "value2"
 
 
+def test__on_secret_changed_updates_jenkins_env_from_new_secret_revision(
+    harness_container: HarnessWithContainer,
+):
+    """
+    arrange: given a secret with a tracked revision and a newer secret revision.
+    act: when secret_changed triggers reconcile after the secret is updated.
+    assert: new keys and changed values reach the Jenkins Pebble layer.
+    """
+    secret_id = f"secret:{secrets.token_hex(4)}"
+    harness = harness_container.harness
+    harness.update_config({"jcasc-environment-secrets": secret_id})
+    harness.begin()
+    jenkins_charm = typing.cast(JenkinsK8sOperatorCharm, harness.charm)
+    container = harness_container.container
+
+    tracked_content = {"OIDC_CLIENT_ID": "old-client-id", "APP_ID": "old-app-id"}
+    latest_content = dict(tracked_content)
+
+    mock_secret = MagicMock()
+
+    def get_content(*, refresh: bool = False) -> dict[str, str]:
+        """Simulate Juju returning the tracked revision unless refreshed."""
+        if refresh:
+            tracked_content.clear()
+            tracked_content.update(latest_content)
+        return dict(tracked_content)
+
+    mock_secret.get_content.side_effect = get_content
+    admin_secret = MagicMock()
+    admin_secret.get_content.return_value = {}
+
+    def get_secret(**kwargs: typing.Any) -> MagicMock:
+        """Return the environment secret by ID and the admin secret by label."""
+        return mock_secret if kwargs.get("id") else admin_secret
+
+    layers = []
+    replan_mock = MagicMock()
+
+    with (
+        patch.object(jenkins_charm, "_reconcile_storage"),
+        patch.object(
+            jenkins_charm,
+            "_reconcile_pre_startup_configurations",
+            return_value="hash123",
+        ),
+        patch.object(jenkins_charm, "_reconcile_admin", return_value="secret"),
+        patch("jenkins.Jenkins.wait_ready"),
+        patch.object(jenkins_charm, "_reconcile_api_token"),
+        patch.object(jenkins_charm, "_reconcile_agents"),
+        patch.object(jenkins_charm, "_reconcile_agent_discovery"),
+        patch.object(jenkins_charm, "_reconcile_plugins"),
+        patch.object(jenkins_charm.model, "get_secret", side_effect=get_secret),
+        patch.object(
+            container, "add_layer", side_effect=lambda _, layer, **__: layers.append(layer)
+        ),
+        patch.object(container, "replan", replan_mock),
+    ):
+        jenkins_charm._reconcile(MagicMock(spec=ops.UpdateStatusEvent))
+        initial_env = layers[-1].to_dict()["services"]["jenkins"]["environment"]
+        assert initial_env["OIDC_CLIENT_ID"] == "old-client-id"
+        assert initial_env["APP_ID"] == "old-app-id"
+
+        latest_content.update(
+            {
+                "OIDC_CLIENT_ID": "new-client-id",
+                "APP_ID": "new-app-id",
+                "GITHUB_APP_ID": "123456",
+            }
+        )
+        event = MagicMock(spec=ops.SecretChangedEvent)
+        event.secret.id = secret_id
+        jenkins_charm._on_secret_changed(event)
+
+    updated_env = layers[-1].to_dict()["services"]["jenkins"]["environment"]
+    assert updated_env["OIDC_CLIENT_ID"] == "new-client-id"
+    assert updated_env["APP_ID"] == "new-app-id"
+    assert updated_env["GITHUB_APP_ID"] == "123456"
+    assert replan_mock.call_count == 2
+
+
 def test__on_secret_changed_triggers_reconcile_for_matching_secret(
     harness_container: HarnessWithContainer,
 ):

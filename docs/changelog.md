@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 2026-12-15
+
+- Refresh the `jcasc-environment-secrets` Juju secret content on every reconcile so
+  updated secret revisions are injected as Jenkins environment variables.
+
 ## 2026-11-18
 
 - Limit automatic Jenkins home ownership reconciliation to the Jenkins home
