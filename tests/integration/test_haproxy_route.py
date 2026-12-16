@@ -15,6 +15,8 @@ import asyncio
 import ipaddress
 import json
 import logging
+
+# nosec B404: fixed iproute2 commands with validated args and no shell are used below.
 import subprocess  # nosec B404
 import time
 from typing import AsyncGenerator
@@ -49,16 +51,12 @@ EXTERNAL_HOSTNAME = "jenkins.internal"
 SPOE_EXTERNAL_HOSTNAME = "jenkins-spoe.internal"
 HAPROXY_ROUTE_RELATION = "haproxy-route"
 SELF_SIGNED_CERTIFICATES_APP_NAME = "self-signed-certificates"
-# gateway-api-integrator (GAI) serves agent-discovery-ingress in this lane
-# instead of Traefik: no ingress-configurator and no Traefik are involved.
 GAI_APPLICATION_NAME = "gai-agent-ingress"
 GAI_CHANNEL = "1/stable"
 GAI_REVISION = 196
 GAI_GATEWAY_CLASS = "ck-gateway"
 AGENT_DISCOVERY_HOSTNAME = "jenkins-agent.internal"
-AGENT_HOSTS_MARKER = "# jenkins-gai-agent-host"
-# Bounds for the agent-machine probe of the published Gateway URL: curl's
-# total-time bound and the juju action timeout, both in seconds.
+LXD_NETWORK = "lxdbr0"
 AGENT_PROBE_CURL_TIMEOUT = 20
 AGENT_PROBE_ACTION_TIMEOUT = 60
 
@@ -95,37 +93,13 @@ def _split_probe_output(stdout: str) -> tuple[str, str | None]:
 
 
 def _action_output_fields(action: Action) -> tuple[str, str, str]:
-    """Extract (stdout, stderr, return code) from a Unit.run action result.
-
-    Juju publishes the run result as a flat map with ``stdout``, ``stderr``
-    and ``return-code`` keys on the action output; older controllers nested
-    the per-unit result, so the known shapes are probed and the raw result is
-    surfaced in failure messages when an unexpected shape is seen.
-    """
+    """Extract (stdout, stderr, return code) from a Unit.run action result."""
     results = action.results or {}
-    if any(key in results for key in ("return-code", "return_code", "stdout", "stderr")):
-        stdout = results.get("stdout") or results.get("Stdout") or ""
-        stderr = results.get("stderr") or results.get("Stderr") or ""
-        code = results.get("return-code") or results.get("return_code") or ""
-        return str(stdout), str(stderr), str(code or "")
-    containers = [results, results.get("result")]
-    for container in containers:
-        if not isinstance(container, dict):
-            continue
-        for value in container.values():
-            if not isinstance(value, dict):
-                continue
-            stdout = value.get("Stdout") or value.get("stdout")
-            stderr = value.get("Stderr") or value.get("stderr")
-            code = (
-                value.get("ReturnCode")
-                or value.get("Code")
-                or value.get("code")
-                or value.get("returncode")
-            )
-            if stdout is not None or stderr is not None or code is not None:
-                return str(stdout or ""), str(stderr or ""), str(code or "")
-    return "", "", ""
+    return (
+        str(results.get("stdout", "")),
+        str(results.get("stderr", "")),
+        str(results.get("return-code", "")),
+    )
 
 
 def _host_interface_for_kubernetes_node(kube_config: str) -> str:
@@ -359,50 +333,41 @@ async def gateway_vip_host_route_fixture(
             )
 
 
-@pytest_asyncio.fixture(name="agent_gateway_hosts")
-async def agent_gateway_hosts_fixture(
-    jenkins_machine_agents: Application, gateway_vip: str
-) -> AsyncGenerator[None, None]:
-    """Map the GAI hostname to its allocated VIP inside disposable LXD agents."""
+@pytest_asyncio.fixture(name="agent_gateway_dns")
+async def agent_gateway_dns_fixture(gateway_vip: str) -> AsyncGenerator[None, None]:
+    """Publish the GAI hostname in the LXD bridge dnsmasq zone for this test run."""
     vip = str(ipaddress.ip_address(gateway_vip))
-    add_command = (
-        f"sudo sed -i '/{AGENT_HOSTS_MARKER}$/d' /etc/hosts && "
-        f"printf '%s %s {AGENT_HOSTS_MARKER}\\n' '{vip}' '{AGENT_DISCOVERY_HOSTNAME}' "
-        "| sudo tee -a /etc/hosts >/dev/null && "
-        f"test \"$(getent ahostsv4 '{AGENT_DISCOVERY_HOSTNAME}' | awk 'NR==1 {{print $1}}')\" "
-        f"= '{vip}'"
+    previous = subprocess.run(  # nosec
+        ["sudo", "lxc", "network", "get", LXD_NETWORK, "raw.dnsmasq"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    record = f"address=/{AGENT_DISCOVERY_HOSTNAME}/{vip}"
+    updated = f"{previous}\n{record}" if previous else record
+    subprocess.run(  # nosec
+        ["sudo", "lxc", "network", "set", LXD_NETWORK, "raw.dnsmasq", updated],
+        check=True,
     )
-    remove_command = f"sudo sed -i '/{AGENT_HOSTS_MARKER}$/d' /etc/hosts"
-    configured_units: list[Unit] = []
+    logger.info(
+        "phase=agent_gateway_dns network=%s hostname=%s vip=%s",
+        LXD_NETWORK,
+        AGENT_DISCOVERY_HOSTNAME,
+        vip,
+    )
     try:
-        for unit in jenkins_machine_agents.units:
-            configured_units.append(unit)
-            action = await unit.run(add_command, timeout=AGENT_PROBE_ACTION_TIMEOUT)
-            await action.wait()
-            _, stderr, code = _action_output_fields(action)
-            if action.status != "completed" or code not in ("", "0"):
-                raise RuntimeError(
-                    f"Failed to map {AGENT_DISCOVERY_HOSTNAME} on {unit.name}: "
-                    f"{stderr[:200]!r} (exit {code or 'unknown'})"
-                )
-            logger.info(
-                "phase=agent_gateway_hosts unit=%s hostname=%s vip=%s",
-                unit.name,
-                AGENT_DISCOVERY_HOSTNAME,
-                vip,
-            )
         yield
     finally:
-        for unit in configured_units:
-            action = await unit.run(remove_command, timeout=AGENT_PROBE_ACTION_TIMEOUT)
-            await action.wait()
-            _, stderr, code = _action_output_fields(action)
-            if action.status != "completed" or code not in ("", "0"):
-                logger.error(
-                    "Failed to remove temporary Gateway hostname entry from %s: %s",
-                    unit.name,
-                    stderr[:200],
-                )
+        if previous:
+            subprocess.run(  # nosec
+                ["sudo", "lxc", "network", "set", LXD_NETWORK, "raw.dnsmasq", previous],
+                check=True,
+            )
+        else:
+            subprocess.run(  # nosec
+                ["sudo", "lxc", "network", "unset", LXD_NETWORK, "raw.dnsmasq"],
+                check=True,
+            )
 
 
 @pytest_asyncio.fixture(scope="module", name="self_signed_certificates")
@@ -674,7 +639,7 @@ async def test_haproxy_server_and_gateway_agent_discovery(
     gateway_vip: str,
     gateway_vip_host_route: None,
     jenkins_machine_agents: Application,
-    agent_gateway_hosts: None,
+    agent_gateway_dns: None,
     machine_model: Model,
     ca_cert_path: str,
     jenkins_client_for,
@@ -727,8 +692,8 @@ async def test_haproxy_server_and_gateway_agent_discovery(
     topology = (ServerRoute.HAPROXY, AgentRoute.PATH)
     prefix = expected_jenkins_prefix(model.name, application.name, topology)
 
-    # Jenkins must receive the provider-published hostname URL, which the LXD
-    # agent's temporary hosts entry resolves to the dynamically allocated VIP.
+    # Jenkins must receive the provider-published hostname URL, which resolves
+    # through the temporary LXD bridge DNS record to the dynamically allocated VIP.
     published_url = await _published_ingress_url(ops_test, application.units[0])
     assert published_url == f"http://{AGENT_DISCOVERY_HOSTNAME}{prefix}", (
         f"expected the provider-published Gateway URL "
