@@ -15,11 +15,12 @@ import asyncio
 import ipaddress
 import json
 import logging
+import shlex
 
-# nosec B404: fixed lxc network commands with validated args and no shell are used below.
+# B404 is expected: fixed lxc network commands with validated args and no shell are used below.
 import subprocess  # nosec B404
 import time
-from typing import AsyncGenerator
+from typing import Generator
 from urllib.parse import urlparse
 
 import kubernetes.client
@@ -109,7 +110,8 @@ async def _assert_agent_can_reach_url(unit: Unit, url: str) -> None:
     diagnostic (URL, port, HTTP status, body snippet) naming the prerequisite.
     """
     command = (
-        f"curl -sS -L -m {AGENT_PROBE_CURL_TIMEOUT} -w '\\nHTTP_STATUS:%{{http_code}}\\n' '{url}'"
+        f"curl -sS -L -m {AGENT_PROBE_CURL_TIMEOUT} "
+        f"-w '\\nHTTP_STATUS:%{{http_code}}\\n' {shlex.quote(url)}"
     )
     action = await unit.run(command, timeout=AGENT_PROBE_ACTION_TIMEOUT)
     await action.wait()
@@ -123,9 +125,11 @@ async def _assert_agent_can_reach_url(unit: Unit, url: str) -> None:
             f"{str(action.results)[:300]!r}"
         )
     if action.status != "completed" or code not in ("", "0") or status != "200":
+        parsed_url = urlparse(url)
+        default_port = 443 if parsed_url.scheme == "https" else 80
         pytest.fail(
             "Gateway route unreachable from the agent machine: the published "
-            f"URL {url} (port {urlparse(url).port or 80}) answered HTTP {status} "
+            f"URL {url} (port {parsed_url.port or default_port}) answered HTTP {status} "
             f"(curl exit code {code or 'unknown'}, action status "
             f"{action.status}). Body snippet: {body[:200]!r}. Curl stderr: "
             f"{stderr[:200]!r}. Prerequisite: the cluster Gateway VIP must be "
@@ -179,11 +183,9 @@ async def gai_agent_ingress_fixture(model: Model) -> Application:
     GAI replaces Traefik in this lane. The Jenkins charm relates to GAI's
     ``gateway`` endpoint (ingress interface) through ``agent-discovery-ingress``.
     The Gateway uses the cluster's ``ck-gateway`` GatewayClass and HTTPS
-    enforcement is off, so GAI publishes the configured plain-HTTP hostname;
-    the test maps it to the allocated VIP inside each LXD agent. GAI can briefly
-    block while the relation races its app-data
-    publication before recovering to active, so this wait tolerates transient
-    states and the VIP fixture gates on the real Gateway address.
+    enforcement is off, so GAI publishes the configured plain-HTTP hostname.
+    The ``agent_gateway_dns`` fixture publishes that hostname in the LXD bridge
+    dnsmasq zone for the test run.
     """
     gai = await model.deploy(
         "gateway-api-integrator",
@@ -233,19 +235,23 @@ async def gateway_vip_fixture(
         await asyncio.sleep(5)
 
 
-@pytest_asyncio.fixture(name="agent_gateway_dns")
-async def agent_gateway_dns_fixture(gateway_vip: str) -> AsyncGenerator[None, None]:
+@pytest.fixture(name="agent_gateway_dns")
+def agent_gateway_dns_fixture(gateway_vip: str) -> Generator[None, None, None]:
     """Publish the GAI hostname in the LXD bridge dnsmasq zone for this test run."""
     vip = str(ipaddress.ip_address(gateway_vip))
-    previous = subprocess.run(  # nosec
+    previous = subprocess.run(  # nosec B603, B607
         ["sudo", "lxc", "network", "get", LXD_NETWORK, "raw.dnsmasq"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout.strip()
+    record_prefix = f"address=/{AGENT_DISCOVERY_HOSTNAME}/"
+    retained_lines = [
+        line for line in previous.splitlines() if not line.lstrip().startswith(record_prefix)
+    ]
     record = f"address=/{AGENT_DISCOVERY_HOSTNAME}/{vip}"
-    updated = f"{previous}\n{record}" if previous else record
-    subprocess.run(  # nosec
+    updated = "\n".join([*retained_lines, record])
+    subprocess.run(  # nosec B603, B607
         ["sudo", "lxc", "network", "set", LXD_NETWORK, "raw.dnsmasq", updated],
         check=True,
     )
@@ -259,12 +265,12 @@ async def agent_gateway_dns_fixture(gateway_vip: str) -> AsyncGenerator[None, No
         yield
     finally:
         if previous:
-            subprocess.run(  # nosec
+            subprocess.run(  # nosec B603, B607
                 ["sudo", "lxc", "network", "set", LXD_NETWORK, "raw.dnsmasq", previous],
                 check=True,
             )
         else:
-            subprocess.run(  # nosec
+            subprocess.run(  # nosec B603, B607
                 ["sudo", "lxc", "network", "unset", LXD_NETWORK, "raw.dnsmasq"],
                 check=True,
             )
@@ -536,7 +542,6 @@ async def test_haproxy_server_and_gateway_agent_discovery(
     application: Application,
     haproxy_with_spoe: Application,
     gai_agent_ingress: Application,
-    gateway_vip: str,
     jenkins_machine_agents: Application,
     agent_gateway_dns: None,
     machine_model: Model,
