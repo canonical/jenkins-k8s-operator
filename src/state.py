@@ -95,7 +95,7 @@ class AgentMeta(BaseModel):
 
     Attributes:
         executors: Number of executors of the agent in string format.
-        labels: Comma separated list of labels to be assigned to the agent.
+        labels: Space-separated list of labels to assign to the agent.
         name: The host name of the agent.
     """
 

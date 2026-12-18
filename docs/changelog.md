@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 2026-12-15
 
+- Initialize relation-managed Jenkins nodes with agent `labels`, `executors`, and `remote_fs`
+  values only on creation. Existing nodes preserve manually managed labels and executors; only
+  explicitly published `remote_fs` changes continue to be reconciled.
 - Refresh the `jcasc-environment-secrets` Juju secret content on every reconcile so
   updated secret revisions are injected as Jenkins environment variables.
 

@@ -31,13 +31,17 @@ def _state_with_agents(
     agent_names: list[str],
     remote_fs: dict[str, str] | None = None,
     config: dict[str, str] | None = None,
+    labels: dict[str, str] | None = None,
+    executors: dict[str, str] | None = None,
 ) -> testing.State:
     """Create Scenario state with connected Jenkins container and agent relation."""
     remote_fs = remote_fs or {}
+    labels = labels or {}
+    executors = executors or {}
     remote_units_data = {
         idx: {
-            "executors": "1",
-            "labels": "testing",
+            "executors": executors.get(name, "1"),
+            "labels": labels.get(name, "testing"),
             "name": name,
             **({"remote_fs": remote_fs[name]} if name in remote_fs else {}),
         }
@@ -61,13 +65,17 @@ class FakeJenkinsService:
         self.agents_remote_fs: dict[str, str | None] = dict.fromkeys(
             initial_agents, "/var/lib/jenkins"
         )
+        self.agents_labels: dict[str, str] = dict.fromkeys(initial_agents, "testing")
+        self.agents_executors: dict[str, int] = dict.fromkeys(initial_agents, 1)
 
     def add_agent_node(self, agent_meta: AgentMeta) -> None:
         self.agents_secret_map[agent_meta.name] = secrets.token_hex(16)
         self.agents_remote_fs[agent_meta.name] = agent_meta.remote_fs
+        self.agents_labels[agent_meta.name] = agent_meta.labels
+        self.agents_executors[agent_meta.name] = int(agent_meta.executors)
 
-    def reconcile_agent_node(self, node: SimpleNamespace, agent_meta: AgentMeta) -> None:
-        self.agents_remote_fs[node.name] = agent_meta.remote_fs
+    def reconcile_agent_node_remote_fs(self, node: SimpleNamespace, remote_fs: str) -> None:
+        self.agents_remote_fs[node.name] = remote_fs
 
     def get_node_secret(self, node_name: str) -> str | None:
         return self.agents_secret_map.get(node_name)
@@ -75,6 +83,8 @@ class FakeJenkinsService:
     def remove_agent_node(self, agent_name: str) -> None:
         self.agents_secret_map.pop(agent_name)
         self.agents_remote_fs.pop(agent_name)
+        self.agents_labels.pop(agent_name)
+        self.agents_executors.pop(agent_name)
 
     def list_agent_nodes(self) -> list[SimpleNamespace]:
         return [SimpleNamespace(name=name) for name in self.agents_secret_map]
@@ -143,10 +153,15 @@ def test_reconcile_agents(
             assert f"{agent_name}_secret" in rel_data
 
 
-def test_reconcile_agents_adds_node_with_relation_remote_fs():
-    """New nodes receive the remote filesystem from relation metadata."""
+def test_reconcile_agents_adds_node_with_relation_metadata():
+    """New nodes receive labels, executors, and remote filesystem from relation metadata."""
     ctx = testing.Context(JenkinsK8sOperatorCharm)
-    state = _state_with_agents(["0"], remote_fs={"0": "/workspace/jenkins"})
+    state = _state_with_agents(
+        ["0"],
+        remote_fs={"0": "/workspace/jenkins"},
+        labels={"0": "initial-label"},
+        executors={"0": "4"},
+    )
 
     with (
         patch.object(JenkinsK8sOperatorCharm, "_reconcile", new=lambda self, event: None),
@@ -159,6 +174,8 @@ def test_reconcile_agents_adds_node_with_relation_remote_fs():
         mgr.charm._reconcile_agents(state=charm_state, client=fake_client)  # type: ignore[arg-type]
 
     assert fake_client.agents_remote_fs["0"] == "/workspace/jenkins"
+    assert fake_client.agents_labels["0"] == "initial-label"
+    assert fake_client.agents_executors["0"] == 4
 
 
 def test_reconcile_agents_updates_existing_node_remote_fs():
@@ -177,6 +194,51 @@ def test_reconcile_agents_updates_existing_node_remote_fs():
         mgr.charm._reconcile_agents(state=charm_state, client=fake_client)  # type: ignore[arg-type]
 
     assert fake_client.agents_remote_fs["0"] == "/workspace/jenkins"
+
+
+def test_reconcile_agents_preserves_existing_node_labels_and_executors():
+    """Existing nodes keep labels and executors when relation values change."""
+    ctx = testing.Context(JenkinsK8sOperatorCharm)
+    state = _state_with_agents(
+        ["0"],
+        remote_fs={"0": "/workspace/jenkins"},
+        labels={"0": "replacement-label"},
+        executors={"0": "8"},
+    )
+
+    with (
+        patch.object(JenkinsK8sOperatorCharm, "_reconcile", new=lambda self, event: None),
+        ctx(ctx.on.config_changed(), state) as mgr,
+    ):
+        fake_client = FakeJenkinsService(initial_agents=["0"])
+        charm_state = State.from_charm(mgr.charm)
+        assert charm_state is not None
+
+        mgr.charm._reconcile_agents(state=charm_state, client=fake_client)  # type: ignore[arg-type]
+
+    assert fake_client.agents_labels["0"] == "testing"
+    assert fake_client.agents_executors["0"] == 1
+    assert fake_client.agents_remote_fs["0"] == "/workspace/jenkins"
+
+
+def test_reconcile_agents_leaves_remote_fs_when_not_in_relation():
+    """Existing nodes keep controller-side remoteFS when relation does not publish one."""
+    ctx = testing.Context(JenkinsK8sOperatorCharm)
+    state = _state_with_agents(["0"], labels={"0": "replacement-label"})
+
+    with (
+        patch.object(JenkinsK8sOperatorCharm, "_reconcile", new=lambda self, event: None),
+        ctx(ctx.on.config_changed(), state) as mgr,
+    ):
+        fake_client = FakeJenkinsService(initial_agents=["0"])
+        fake_client.agents_remote_fs["0"] = "/ui/configured/workspace"
+        charm_state = State.from_charm(mgr.charm)
+        assert charm_state is not None
+
+        mgr.charm._reconcile_agents(state=charm_state, client=fake_client)  # type: ignore[arg-type]
+
+    assert fake_client.agents_remote_fs["0"] == "/ui/configured/workspace"
+    assert fake_client.agents_labels["0"] == "testing"
 
 
 @pytest.mark.parametrize(
@@ -205,6 +267,26 @@ def test_reconcile_agents_error(error_stage: str):
         elif error_stage == "secret":
             mock_client.list_agent_nodes.return_value = []
             mock_client.get_node_secret.side_effect = jenkins.JenkinsError()
+        with pytest.raises(jenkins.JenkinsError):
+            mgr.charm._reconcile_agents(state=charm_state, client=mock_client)
+
+
+def test_reconcile_agents_propagates_remote_fs_update_error():
+    """_reconcile_agents propagates JenkinsError from the remoteFS update stage."""
+    ctx = testing.Context(JenkinsK8sOperatorCharm)
+    state = _state_with_agents(["0"], remote_fs={"0": "/workspace/jenkins"})
+
+    with (
+        patch.object(JenkinsK8sOperatorCharm, "_reconcile", new=lambda self, event: None),
+        ctx(ctx.on.config_changed(), state) as mgr,
+    ):
+        mock_client = MagicMock(spec=jenkins.Jenkins)
+        mock_client.list_agent_nodes.return_value = [SimpleNamespace(name="0")]
+        mock_client.get_node_secret.return_value = "secret"
+        mock_client.reconcile_agent_node_remote_fs.side_effect = jenkins.JenkinsError()
+        charm_state = State.from_charm(mgr.charm)
+        assert charm_state is not None
+
         with pytest.raises(jenkins.JenkinsError):
             mgr.charm._reconcile_agents(state=charm_state, client=mock_client)
 
@@ -339,8 +421,8 @@ def test_reconcile_agents_propagates_unmanaged_delete_error():
             mgr.charm._reconcile_agents(charm_state, client)
 
 
-def test_update_agent_nodes_skips_external_agent_pattern():
-    """External nodes are not changed during relation reconciliation."""
+def test_reconcile_agent_remote_fs_skips_external_agent_pattern():
+    """External nodes are not changed during remote filesystem reconciliation."""
     ctx = testing.Context(JenkinsK8sOperatorCharm)
     state = _state_with_agents(["external-0"], config={"external-agent-nodes": "external-*"})
 
@@ -351,16 +433,25 @@ def test_update_agent_nodes_skips_external_agent_pattern():
         charm_state = State.from_charm(mgr.charm)
         assert charm_state is not None
         client = MagicMock(spec=jenkins.Jenkins)
-        relation = {object(): [AgentMeta(executors="2", labels="new-label", name="external-0")]}
+        relation = {
+            object(): [
+                AgentMeta(
+                    executors="2",
+                    labels="new-label",
+                    name="external-0",
+                    remote_fs="/relation/workspace",
+                )
+            ]
+        }
 
-        mgr.charm._update_agent_nodes_from_relation(
+        mgr.charm._reconcile_agent_remote_fs_from_relation(
             agent_relation=relation,
             agent_nodes=[SimpleNamespace(name="external-0")],
             external_agent_nodes=charm_state.external_agent_nodes,
             api_client=client,
         )
 
-    client.reconcile_agent_node.assert_not_called()
+    client.reconcile_agent_node_remote_fs.assert_not_called()
 
 
 def test_reconcile_agents_skips_external_agent_pattern(caplog: pytest.LogCaptureFixture):
