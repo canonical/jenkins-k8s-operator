@@ -1,13 +1,38 @@
 # Copyright 2026 Canonical Ltd.
 # See LICENSE file for licensing details.
 
-"""Integration tests for the jenkins-k8s haproxy-route relation."""
+"""Integration tests for the jenkins-k8s haproxy-route relation.
 
+The combined HAProxy+agent test serves agent discovery through
+gateway-api-integrator (GAI, Gateway API) instead of Traefik: Jenkins' native
+haproxy-route stays directly integrated with the HAProxy offer for the browser
+route, while agent-discovery-ingress is served by a GAI Gateway. A bounded
+probe from a machine-agent unit fails fast, with prerequisites, when the
+published Gateway URL is unreachable from the agent network.
+"""
+
+import asyncio
+import ipaddress
+import json
+import logging
+import shlex
+
+# B404 is expected: fixed lxc network commands with validated args and no shell are used below.
+import subprocess  # nosec B404
+import time
+from typing import Generator
+from urllib.parse import urlparse
+
+import kubernetes.client
+import kubernetes.config
 import pytest
 import pytest_asyncio
 import requests
+from juju.action import Action
 from juju.application import Application
 from juju.model import Model
+from juju.unit import Unit
+from pytest_operator.plugin import OpsTest
 from requests_toolbelt.adapters.host_header_ssl import HostHeaderSSLAdapter
 
 from .constants import (
@@ -19,11 +44,20 @@ from .constants import (
 from .helpers import assert_job_success, get_model_unit_addresses
 from .types_ import KeycloakOIDCMetadata
 
+logger = logging.getLogger(__name__)
+
 EXTERNAL_HOSTNAME = "jenkins.internal"
 SPOE_EXTERNAL_HOSTNAME = "jenkins-spoe.internal"
 HAPROXY_ROUTE_RELATION = "haproxy-route"
 SELF_SIGNED_CERTIFICATES_APP_NAME = "self-signed-certificates"
-AGENT_TRAEFIK_APPLICATION_NAME = "agent-discovery-traefik"
+GAI_APPLICATION_NAME = "gai-agent-ingress"
+GAI_CHANNEL = "1/stable"
+GAI_REVISION = 196
+GAI_GATEWAY_CLASS = "ck-gateway"
+AGENT_DISCOVERY_HOSTNAME = "jenkins-agent.internal"
+LXD_NETWORK = "lxdbr0"
+AGENT_PROBE_CURL_TIMEOUT = 20
+AGENT_PROBE_ACTION_TIMEOUT = 60
 
 
 def _has_relation(application: Application, endpoint_name: str) -> bool:
@@ -44,29 +78,202 @@ async def _ensure_relation(
         await model.integrate(f"{application.name}:{endpoint_name}", target)
 
 
-@pytest_asyncio.fixture(scope="module", name="traefik_agent_ingress")
-async def traefik_agent_ingress_fixture(model: Model) -> Application:
-    """Deploy the pinned Traefik used by the PS7 agent-ingress topology."""
-    traefik = await model.deploy(
-        "traefik-k8s",
-        channel="latest/stable",
-        revision=377,
+def _split_probe_output(stdout: str) -> tuple[str, str | None]:
+    """Split probe stdout into the response body and the HTTP status.
+
+    The probe command prints the body followed by an ``HTTP_STATUS:<code>``
+    marker line; an absent marker means the command never completed cleanly.
+    """
+    marker = "\nHTTP_STATUS:"
+    if marker not in stdout:
+        return stdout, None
+    body, _, status = stdout.rpartition(marker)
+    return body, status.strip() or None
+
+
+def _action_output_fields(action: Action) -> tuple[str, str, str]:
+    """Extract (stdout, stderr, return code) from a Unit.run action result."""
+    results = action.results or {}
+    return (
+        str(results.get("stdout", "")),
+        str(results.get("stderr", "")),
+        str(results.get("return-code", "")),
+    )
+
+
+async def _assert_agent_can_reach_url(unit: Unit, url: str) -> None:
+    """Fail fast when the agent machine cannot reach the published Gateway URL.
+
+    The probe runs a bounded curl on the agent unit through libjuju (Unit.run),
+    so it works from any runner context without CLI controller/model plumbing.
+    It never skips: an unreachable route fails the test with a sanitized
+    diagnostic (URL, port, HTTP status, body snippet) naming the prerequisite.
+    """
+    command = (
+        f"curl -sS -L -m {AGENT_PROBE_CURL_TIMEOUT} "
+        f"-w '\\nHTTP_STATUS:%{{http_code}}\\n' {shlex.quote(url)}"
+    )
+    action = await unit.run(command, timeout=AGENT_PROBE_ACTION_TIMEOUT)
+    await action.wait()
+    stdout, stderr, code = _action_output_fields(action)
+    body, status = _split_probe_output(stdout)
+    if status is None:
+        pytest.fail(
+            "agent URL probe returned no HTTP status (curl exit code "
+            f"{code or 'unknown'}, action status {action.status}): stdout "
+            f"{stdout[:200]!r}, stderr {stderr[:200]!r}, raw result "
+            f"{str(action.results)[:300]!r}"
+        )
+    if action.status != "completed" or code not in ("", "0") or status != "200":
+        parsed_url = urlparse(url)
+        default_port = 443 if parsed_url.scheme == "https" else 80
+        pytest.fail(
+            "Gateway route unreachable from the agent machine: the published "
+            f"URL {url} (port {parsed_url.port or default_port}) answered HTTP {status} "
+            f"(curl exit code {code or 'unknown'}, action status "
+            f"{action.status}). Body snippet: {body[:200]!r}. Curl stderr: "
+            f"{stderr[:200]!r}. Prerequisite: the cluster Gateway VIP must be "
+            "routable from the machine-agent network; where it is not (for "
+            "example a LoadBalancer VIP without a return route), a dedicated "
+            "KPR/Gateway lane or a routable VIP advertisement is required. "
+            "This test fails fast instead of skipping."
+        )
+    logger.info("phase=agent_url_probe unit=%s url=%s status=%s", unit.name, url, status)
+
+
+def _get_gateway_ip_address(
+    custom_api: kubernetes.client.CustomObjectsApi, namespace: str, name: str
+) -> str | None:
+    """Return the IPAddress advertised in a Gateway resource status, if any."""
+    try:
+        gateway = custom_api.get_namespaced_custom_object(
+            group="gateway.networking.k8s.io",
+            version="v1",
+            namespace=namespace,
+            plural="gateways",
+            name=name,
+        )
+    except kubernetes.client.ApiException as exc:
+        if exc.status == 404:
+            return None
+        raise
+    for address in (gateway.get("status") or {}).get("addresses") or []:
+        if address.get("type") == "IPAddress" and address.get("value"):
+            return str(address["value"])
+    return None
+
+
+async def _published_ingress_url(ops_test: OpsTest, unit: Unit) -> str | None:
+    """Return the URL the provider published on the agent-discovery relation."""
+    ret, stdout, stderr = await ops_test.juju("show-unit", "--format", "json", unit.name)
+    assert ret == 0, f"juju show-unit failed for {unit.name}: {stderr}"
+    for relation_info in json.loads(stdout)[unit.name].get("relation-info", []):
+        if relation_info.get("endpoint") != "agent-discovery-ingress":
+            continue
+        ingress_raw = (relation_info.get("application-data") or {}).get("ingress")
+        if ingress_raw:
+            return str(json.loads(ingress_raw)["url"])
+    return None
+
+
+@pytest_asyncio.fixture(scope="module", name="gai_agent_ingress")
+async def gai_agent_ingress_fixture(model: Model) -> Application:
+    """Deploy gateway-api-integrator (GAI) serving agent discovery via a Gateway.
+
+    GAI replaces Traefik in this lane. The Jenkins charm relates to GAI's
+    ``gateway`` endpoint (ingress interface) through ``agent-discovery-ingress``.
+    The Gateway uses the cluster's ``ck-gateway`` GatewayClass and HTTPS
+    enforcement is off, so GAI publishes the configured plain-HTTP hostname.
+    The ``agent_gateway_dns`` fixture publishes that hostname in the LXD bridge
+    dnsmasq zone for the test run.
+    """
+    gai = await model.deploy(
+        "gateway-api-integrator",
+        channel=GAI_CHANNEL,
+        revision=GAI_REVISION,
         trust=True,
-        config={"routing_mode": "path"},
-        application_name=AGENT_TRAEFIK_APPLICATION_NAME,
+        config={
+            "gateway-class": GAI_GATEWAY_CLASS,
+            "external-hostname": AGENT_DISCOVERY_HOSTNAME,
+            "enforce-https": False,
+        },
+        application_name=GAI_APPLICATION_NAME,
     )
     await model.wait_for_idle(
-        apps=[traefik.name],
+        apps=[gai.name],
         status="active",
         timeout=20 * 60,
-        raise_on_error=False,
+        idle_period=30,
     )
-    unit_ips = await get_model_unit_addresses(model=model, app_name=traefik.name)
-    assert unit_ips, f"Unit IP address not found for {traefik.name}"
-    # Concierge does not provide a LoadBalancer address. Publish the unit
-    # address explicitly so Traefik can provide a usable ingress URL to agents.
-    await traefik.set_config({"external_hostname": unit_ips[0]})
-    return traefik
+    return gai
+
+
+@pytest_asyncio.fixture(scope="module", name="gateway_vip")
+async def gateway_vip_fixture(
+    model: Model, gai_agent_ingress: Application, kube_config: str
+) -> str:
+    """Discover the VIP the cluster load balancer assigned to the GAI Gateway."""
+    kubernetes.config.load_kube_config(config_file=kube_config)
+    custom_api = kubernetes.client.CustomObjectsApi()
+    deadline = time.monotonic() + 5 * 60
+    while True:
+        vip = _get_gateway_ip_address(custom_api, model.name, gai_agent_ingress.name)
+        if vip:
+            logger.info(
+                "phase=gateway_vip gateway=%s namespace=%s vip=%s",
+                gai_agent_ingress.name,
+                model.name,
+                vip,
+            )
+            return vip
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"Gateway {gai_agent_ingress.name!r} in namespace {model.name!r} received no "
+                "IPAddress within 300s. Check 'kubectl get gateway -n <model> <gateway>' "
+                "status conditions and the gateway-api-integrator unit status."
+            )
+        await asyncio.sleep(5)
+
+
+@pytest.fixture(name="agent_gateway_dns")
+def agent_gateway_dns_fixture(gateway_vip: str) -> Generator[None, None, None]:
+    """Publish the GAI hostname in the LXD bridge dnsmasq zone for this test run."""
+    vip = str(ipaddress.ip_address(gateway_vip))
+    previous = subprocess.run(  # nosec B603, B607
+        ["sudo", "lxc", "network", "get", LXD_NETWORK, "raw.dnsmasq"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    record_prefix = f"address=/{AGENT_DISCOVERY_HOSTNAME}/"
+    retained_lines = [
+        line for line in previous.splitlines() if not line.lstrip().startswith(record_prefix)
+    ]
+    record = f"address=/{AGENT_DISCOVERY_HOSTNAME}/{vip}"
+    updated = "\n".join([*retained_lines, record])
+    subprocess.run(  # nosec B603, B607
+        ["sudo", "lxc", "network", "set", LXD_NETWORK, "raw.dnsmasq", updated],
+        check=True,
+    )
+    logger.info(
+        "phase=agent_gateway_dns network=%s hostname=%s vip=%s",
+        LXD_NETWORK,
+        AGENT_DISCOVERY_HOSTNAME,
+        vip,
+    )
+    try:
+        yield
+    finally:
+        if previous:
+            subprocess.run(  # nosec B603, B607
+                ["sudo", "lxc", "network", "set", LXD_NETWORK, "raw.dnsmasq", previous],
+                check=True,
+            )
+        else:
+            subprocess.run(  # nosec B603, B607
+                ["sudo", "lxc", "network", "unset", LXD_NETWORK, "raw.dnsmasq"],
+                check=True,
+            )
 
 
 @pytest_asyncio.fixture(scope="module", name="self_signed_certificates")
@@ -330,36 +537,81 @@ async def test_haproxy_spoe_redirects_to_oidc(
 
 
 @pytest.mark.abort_on_fail
-async def test_haproxy_server_and_traefik_agent_discovery(
+async def test_haproxy_server_and_gateway_agent_discovery(
     model: Model,
     application: Application,
     haproxy_with_spoe: Application,
-    traefik_agent_ingress: Application,
+    gai_agent_ingress: Application,
     jenkins_machine_agents: Application,
+    agent_gateway_dns: None,
     machine_model: Model,
     ca_cert_path: str,
     jenkins_client_for,
+    ops_test: OpsTest,
 ):
-    """Verify HAProxy serves Jenkins while Traefik serves machine agents."""
+    """
+    arrange: relate jenkins-k8s to the HAProxy offer via haproxy-route, to GAI
+             via agent-discovery-ingress, and to the cross-model agent offer;
+             wait for the deployments to settle.
+
+    act: read the provider-published URL, probe it from an agent machine,
+         request the Jenkins UI through HAProxy, and run a job on the agent.
+
+    assert: the published URL is the provider Gateway URL (not a pod-IP
+            fallback), the agent-machine probe succeeds, HAProxy redirects to
+            OIDC at the shared prefix, and the job runs successfully on the
+            agent connected through the Gateway route.
+    """
     await application.set_config({"external-hostname": SPOE_EXTERNAL_HOSTNAME})
 
+    # Cross-model relation: k8s model (jenkins) -> machine model (haproxy).
     await _ensure_relation(
         model,
         application,
         HAPROXY_ROUTE_RELATION,
         f"{MACHINE_CONTROLLER_NAME}:admin/{machine_model.name}.{HAPROXY_ROUTE_RELATION}",
     )
+    # Agent discovery through GAI's gateway endpoint (ingress interface).
     await _ensure_relation(
-        model, application, "agent-discovery-ingress", f"{traefik_agent_ingress.name}:ingress"
+        model, application, "agent-discovery-ingress", f"{gai_agent_ingress.name}:gateway"
     )
+    # Cross-model agent offer.
     await _ensure_relation(
         model, application, "agent", f"{MACHINE_CONTROLLER_NAME}:admin/{machine_model.name}.agent"
     )
 
-    await model.wait_for_idle(apps=[application.name], wait_for_active=True, timeout=20 * 60)
+    await model.wait_for_idle(
+        apps=[application.name, gai_agent_ingress.name],
+        wait_for_active=True,
+        timeout=20 * 60,
+    )
     await machine_model.wait_for_idle(
         apps=[haproxy_with_spoe.name], wait_for_active=True, timeout=20 * 60
     )
+    # Jenkins serves the UI and the agent protocol from one global prefix. With
+    # haproxy-route as the server route and a path-routed agent route, the agent
+    # route defines that prefix, and the charm publishes it to haproxy-route so
+    # the server route still reaches Jenkins. GAI matches the same PathPrefix
+    # without a rewrite filter, so the prefix survives end to end.
+    topology = (ServerRoute.HAPROXY, AgentRoute.PATH)
+    prefix = expected_jenkins_prefix(model.name, application.name, topology)
+
+    # Jenkins must receive the provider-published hostname URL, which resolves
+    # through the temporary LXD bridge DNS record to the dynamically allocated VIP.
+    published_url = await _published_ingress_url(ops_test, application.units[0])
+    assert published_url == f"http://{AGENT_DISCOVERY_HOSTNAME}{prefix}", (
+        f"expected the provider-published Gateway URL "
+        f"http://{AGENT_DISCOVERY_HOSTNAME}{prefix}, "
+        f"got {published_url!r}"
+    )
+
+    # Fail fast when the published URL is not reachable from the agent machines:
+    # the Gateway route is a prerequisite for the agent connection, so probe it
+    # before waiting for the agent units. An unreachable route also makes the
+    # agent charm fail its readiness hook, and this probe surfaces the
+    # prerequisite instead of that downstream hook error.
+    await _assert_agent_can_reach_url(jenkins_machine_agents.units[0], f"{published_url}/login")
+
     # The agent application can still be in maintenance while the CMR is
     # established. Do not enqueue a Jenkins job until its units are active;
     # otherwise Jenkins reports all nodes offline while the charm is installing.
@@ -370,13 +622,6 @@ async def test_haproxy_server_and_traefik_agent_discovery(
         timeout=20 * 60,
         check_freq=5,
     )
-
-    # Jenkins serves the UI and the agent protocol from one global prefix. With
-    # haproxy-route as the server route and a path-routed agent route, the agent
-    # route defines that prefix, and the charm publishes it to haproxy-route so
-    # the server route still reaches Jenkins.
-    topology = (ServerRoute.HAPROXY, AgentRoute.PATH)
-    prefix = expected_jenkins_prefix(model.name, application.name, topology)
 
     haproxy_ip = (await get_model_unit_addresses(machine_model, haproxy_with_spoe.name))[0]
     session = requests.Session()
